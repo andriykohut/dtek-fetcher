@@ -7,7 +7,8 @@ import (
 	"net/http"
 )
 
-const DefaultMaxHTMLBytes = 8 << 20 // 8 MiB
+// DefaultMaxHTMLBytes bounds a page. DTEK's pages have about 1 MiB, and parsing takes many times the size of the page.
+const DefaultMaxHTMLBytes = 3 << 20
 
 // Fetcher retrieves raw HTML for a target shutdowns page URL.
 type Fetcher interface {

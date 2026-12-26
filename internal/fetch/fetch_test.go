@@ -63,6 +63,7 @@ type mockCDPState struct {
 	closedTarget       bool
 	disposedContext    bool
 	calledBrowserClose bool
+	disposeOnDetach    bool
 }
 
 func startMockCDPServer(t *testing.T, st *mockCDPState) *httptest.Server {
@@ -119,6 +120,13 @@ func startMockCDPServer(t *testing.T, st *mockCDPState) *httptest.Server {
 
 			switch req.Method {
 			case "Target.createBrowserContext":
+				var params struct {
+					DisposeOnDetach bool `json:"disposeOnDetach"`
+				}
+				_ = json.Unmarshal(req.Params, &params)
+				st.mu.Lock()
+				st.disposeOnDetach = params.DisposeOnDetach
+				st.mu.Unlock()
 				if rejectCtx {
 					writeJSON(map[string]any{"id": req.ID, "error": map[string]any{"code": -32601, "message": "not found"}})
 				} else {
@@ -196,6 +204,9 @@ func TestCDPFetcher_ChromeDiscoveryResolvesHostToIPAndCleansUp(t *testing.T) {
 	if st.calledBrowserClose {
 		t.Fatalf("must NEVER call Browser.close on shared browser")
 	}
+	if !st.disposeOnDetach {
+		t.Fatalf("the browser must drop the context by itself when the connection ends without cleanup")
+	}
 }
 
 func TestCDPFetcher_DirectWSLightpandaFallbackContext(t *testing.T) {
@@ -228,6 +239,19 @@ func TestCDPFetcher_DirectWSLightpandaFallbackContext(t *testing.T) {
 	}
 	if st.disposedContext {
 		t.Fatalf("should not call disposeBrowserContext when createBrowserContext was unsupported")
+	}
+}
+
+func TestCDPFetcher_RejectsOversizedPage(t *testing.T) {
+	page := `<html><script>DisconSchedule.fact = {};</script>`
+	st := &mockCDPState{html: page + strings.Repeat("a", DefaultMaxHTMLBytes+1-len(page))}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("chrome", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{SettleTimeout: 50 * time.Millisecond})
+
+	if _, err := f.Fetch(context.Background(), "https://example.test/huge"); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("expected a size limit error, got %v", err)
 	}
 }
 

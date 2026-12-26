@@ -150,6 +150,21 @@ func TestParsePage_MissingBannerSetsNullAndFlagsWarning(t *testing.T) {
 	}
 }
 
+func TestParsePage_KeepsEveryBanner(t *testing.T) {
+	fact := fmt.Sprintf(`{"update":"26.12.2026 07:38","today":%s,"data":[]}`, todayKey)
+	banners := `<div class="m-attention__text">Технічні роботи.</div><p>Інше</p>` +
+		`<div class="m-attention__text"></div>` +
+		`<div class="m-attention__text">Введені <span class="m-attention__text">екстрені</span> відключення.</div>`
+
+	res, err := ParsePage(makeHTML(fact, banners), validReadAt)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(string(res.JSON), `"attention":{"text":"Технічні роботи.\nВведені екстрені відключення."}`) {
+		t.Fatalf("expected both banners once each, got: %s", string(res.JSON))
+	}
+}
+
 func TestParsePage_BracesInsideStringsInFact(t *testing.T) {
 	// Extra string field containing braces and escaped quotes must not break brace counting.
 	fact := fmt.Sprintf(`{"note":"a } { \" } string","update":"26.12.2026 07:38","today":%s,"data":[]}`, todayKey)

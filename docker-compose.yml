@@ -27,7 +27,7 @@ services:
       - "127.0.0.1:8790:8080"
 
   lightpanda:
-    image: lightpanda/browser:latest
+    image: lightpanda/browser:1.0.11
     restart: unless-stopped
     mem_limit: 256m
     memswap_limit: 256m

@@ -20,7 +20,7 @@ import (
 const (
 	defaultCDPSettleTimeout = 5 * time.Second
 	defaultCDPPollInterval  = 250 * time.Millisecond
-	cdpReadLimitBytes       = 16 << 20 // 16 MiB for large HTML pages
+	cdpReadLimitBytes       = 4 * DefaultMaxHTMLBytes // JSON escaping can triple Cyrillic text
 	cdpCleanupTimeout       = 5 * time.Second
 )
 
@@ -105,10 +105,11 @@ func (f *CDPFetcher) Fetch(ctx context.Context, targetURL string) (string, error
 	}()
 
 	// Create an isolated browser context when supported; fall back to default context otherwise.
+	// disposeOnDetach makes the browser close it when the connection ends without the cleanup above.
 	var ctxRes struct {
 		BrowserContextID string `json:"browserContextId"`
 	}
-	if raw, err := client.call(ctx, "", "Target.createBrowserContext", map[string]any{}); err == nil {
+	if raw, err := client.call(ctx, "", "Target.createBrowserContext", map[string]any{"disposeOnDetach": true}); err == nil {
 		if err := json.Unmarshal(raw, &ctxRes); err == nil {
 			browserContextID = ctxRes.BrowserContextID
 		}
@@ -223,6 +224,9 @@ func evaluateOuterHTML(ctx context.Context, client *cdpClient, sessionID string)
 	s, ok := evalRes.Result.Value.(string)
 	if !ok {
 		return "", fmt.Errorf("unexpected Runtime.evaluate result type %q", evalRes.Result.Type)
+	}
+	if len(s) > DefaultMaxHTMLBytes {
+		return "", fmt.Errorf("page exceeds %d byte limit", DefaultMaxHTMLBytes)
 	}
 	return s, nil
 }

@@ -315,13 +315,16 @@ func extractAttention(htmlDoc string) (*string, bool, error) {
 	if err != nil {
 		return nil, false, fmt.Errorf("parse html: %w", err)
 	}
-	node := findByClass(root, attentionClass)
-	if node == nil {
+	nodes := findByClass(root, attentionClass)
+	if len(nodes) == 0 {
 		return nil, true, nil
 	}
 
 	var b strings.Builder
-	collectText(node, &b)
+	for _, node := range nodes {
+		ensureNewline(&b)
+		collectText(node, &b)
+	}
 
 	normalized := strings.ReplaceAll(b.String(), "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
@@ -344,24 +347,24 @@ func extractAttention(htmlDoc string) (*string, bool, error) {
 	return &text, false, nil
 }
 
-func findByClass(n *html.Node, target string) *html.Node {
+// findByClass returns the elements with the class target in document order, without those inside another one.
+func findByClass(n *html.Node, target string) []*html.Node {
 	if n.Type == html.ElementNode {
 		for _, a := range n.Attr {
 			if a.Key == "class" {
 				for _, tok := range strings.Fields(a.Val) {
 					if tok == target {
-						return n
+						return []*html.Node{n}
 					}
 				}
 			}
 		}
 	}
+	var found []*html.Node
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if found := findByClass(c, target); found != nil {
-			return found
-		}
+		found = append(found, findByClass(c, target)...)
 	}
-	return nil
+	return found
 }
 
 func collectText(n *html.Node, b *strings.Builder) {
