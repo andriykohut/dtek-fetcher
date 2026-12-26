@@ -33,6 +33,12 @@ services:
     memswap_limit: 256m
     environment:
       LIGHTPANDA_DISABLE_TELEMETRY: "true"
+    # It logs every script that it runs, about 2 MB a day.
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
 
 volumes:
   dtek-data:
