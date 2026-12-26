@@ -270,6 +270,11 @@ func validateFact(raw []byte, readAt time.Time) (string, int, error) {
 	}
 }
 
+// SameDay reports whether a and b are on the same day in Kyiv.
+func SameDay(a, b time.Time) bool {
+	return a.In(kyivLoc).Format(time.DateOnly) == b.In(kyivLoc).Format(time.DateOnly)
+}
+
 func parseKyivMidnight(secStr string) (time.Time, error) {
 	sec, err := strconv.ParseInt(secStr, 10, 64)
 	if err != nil {

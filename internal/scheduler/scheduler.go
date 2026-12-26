@@ -16,7 +16,23 @@ const (
 	defaultPollInterval    = 5 * time.Minute
 	defaultFetchTimeout    = 60 * time.Second
 	fallbackHTTPMaxTimeout = 15 * time.Second
+	checkTimeout           = 15 * time.Second
+
+	// maxPageAge bounds how late a new banner is noticed, because a check covers only the schedule.
+	maxPageAge = 15 * time.Minute
 )
+
+// updateChecker is a fetch.Fetcher that can ask whether the schedule has changed without loading the page.
+type updateChecker interface {
+	Unchanged(ctx context.Context, targetURL, factUpdate string) (bool, error)
+}
+
+// pageRead describes the page that a region's file comes from. The zero value stands for none.
+type pageRead struct {
+	at         time.Time
+	factUpdate string
+	checker    updateChecker // nil if the strategy that loaded the page has no check
+}
 
 // FileWriter writes validated schedule bytes atomically.
 type FileWriter interface {
@@ -108,7 +124,7 @@ func New(opts Options) *Scheduler {
 func (s *Scheduler) RunOnce(ctx context.Context) error {
 	var errs []error
 	for _, r := range s.regions {
-		if err := s.runRegion(ctx, r); err != nil {
+		if _, err := s.runRegion(ctx, r); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", r.Name, err))
 		}
 	}
@@ -124,6 +140,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 
 	nextRun := make([]time.Time, len(s.regions))
 	failures := make([]int, len(s.regions))
+	pages := make([]pageRead, len(s.regions))
 	start := s.now()
 	for i := range nextRun {
 		nextRun[i] = start
@@ -143,7 +160,16 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				continue
 			}
 			ranAny = true
-			if err := s.runRegion(ctx, region); err != nil {
+			if s.unchanged(ctx, region, pages[i]) {
+				nextRun[i] = s.now().Add(s.pollInterval)
+				if due := s.pageDue(pages[i]); due.Before(nextRun[i]) {
+					nextRun[i] = due
+				}
+				continue
+			}
+			page, err := s.runRegion(ctx, region)
+			pages[i] = page
+			if err != nil {
 				failures[i]++
 				delay := s.backoffDelay(failures[i])
 				nextRun[i] = s.now().Add(delay)
@@ -194,9 +220,34 @@ func (s *Scheduler) backoffDelay(consecutiveFailures int) time.Duration {
 	return s.backoff[idx]
 }
 
-func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) error {
+// pageDue returns when the page must be loaded again, early enough that every region can use up its timeout first.
+func (s *Scheduler) pageDue(page pageRead) time.Time {
+	return page.at.Add(maxPageAge - time.Duration(len(s.regions))*s.fetchTimeout)
+}
+
+// unchanged reports whether the file made from page can stay as it is. It is false whenever that is not certain.
+func (s *Scheduler) unchanged(ctx context.Context, region RegionConfig, page pageRead) bool {
+	now := s.now()
+	if page.checker == nil || !now.Before(s.pageDue(page)) || !parse.SameDay(now, page.at) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	same, err := page.checker.Unchanged(ctx, region.URL, page.factUpdate)
+	if err != nil {
+		s.logger.Warn("check failed, loading the page", "region", region.Name, "err", err)
+		return false
+	}
+	if same {
+		s.logger.Info("region unchanged", "region", region.Name, "factUpdate", page.factUpdate)
+	}
+	return same
+}
+
+// runRegion loads the region's page and writes its file. The returned pageRead is zero after an error.
+func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) (pageRead, error) {
 	if len(region.Fetchers) == 0 {
-		return errors.New("no fetch strategies configured")
+		return pageRead{}, errors.New("no fetch strategies configured")
 	}
 
 	regionCtx, regionCancel := context.WithTimeout(ctx, s.fetchTimeout)
@@ -223,6 +274,7 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) error {
 			}
 		}
 
+		startedAt := s.now()
 		htmlDoc, fetchErr := fetcher.Fetch(attemptCtx, region.URL)
 		if attemptCancel != nil {
 			attemptCancel()
@@ -257,7 +309,7 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) error {
 		}
 
 		if err := s.store.WriteAtomic(region.File, res.JSON); err != nil {
-			return fmt.Errorf("write %s: %w", region.File, err)
+			return pageRead{}, fmt.Errorf("write %s: %w", region.File, err)
 		}
 
 		s.logger.Info("region updated",
@@ -268,10 +320,11 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) error {
 			"days", res.DayCount,
 			"bytes", len(res.JSON),
 		)
-		return nil
+		checker, _ := fetcher.(updateChecker)
+		return pageRead{at: startedAt, factUpdate: res.FactUpdate, checker: checker}, nil
 	}
 
-	return errors.New(strings.Join(attemptErrs, "; "))
+	return pageRead{}, errors.New(strings.Join(attemptErrs, "; "))
 }
 
 func defaultSleep(ctx context.Context, d time.Duration) error {

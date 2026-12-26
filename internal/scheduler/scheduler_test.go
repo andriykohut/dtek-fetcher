@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -382,5 +383,204 @@ func TestScheduler_StrategyTimeoutBudgets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type checkingFetcher struct {
+	stubFetcher
+	unchanged func(factUpdate string) (bool, error)
+}
+
+func (c *checkingFetcher) Unchanged(_ context.Context, _, factUpdate string) (bool, error) {
+	return c.unchanged(factUpdate)
+}
+
+func TestScheduler_ChecksBetweenPages(t *testing.T) {
+	unchanged := func(int) (bool, error) { return true, nil }
+	cases := []struct {
+		name      string
+		start     time.Time
+		poll      time.Duration
+		check     func(n int) (bool, error)
+		pageFails func(n int) bool
+		fallback  bool
+		want      []string
+	}{
+		{
+			name:  "no change",
+			check: unchanged,
+			want:  []string{"page 10:00", "check 10:05", "check 10:10", "page 10:14", "check 10:19", "check 10:24", "page 10:28"},
+		},
+		{
+			name:  "change",
+			check: func(n int) (bool, error) { return n != 1, nil },
+			want:  []string{"page 10:00", "check 10:05", "page 10:05", "check 10:10", "check 10:15", "page 10:19", "check 10:24", "check 10:29"},
+		},
+		{
+			name:  "failed check",
+			check: func(n int) (bool, error) { return false, errors.New("expired session") },
+			want: []string{
+				"page 10:00", "check 10:05", "page 10:05", "check 10:10", "page 10:10", "check 10:15", "page 10:15",
+				"check 10:20", "page 10:20", "check 10:25", "page 10:25", "check 10:30", "page 10:30",
+			},
+		},
+		{
+			name:      "no check after a failed page",
+			check:     func(n int) (bool, error) { return n != 1, nil },
+			pageFails: func(n int) bool { return n == 2 || n == 3 },
+			want:      []string{"page 10:00", "check 10:05", "page 10:05", "page 10:10", "page 10:15", "check 10:20", "check 10:25", "page 10:29"},
+		},
+		{
+			name:  "new day in Kyiv",
+			start: time.Date(2026, 12, 26, 21, 52, 0, 0, time.UTC),
+			check: unchanged,
+			want:  []string{"page 23:52", "check 23:57", "page 00:02", "check 00:07", "check 00:12", "page 00:16", "check 00:21"},
+		},
+		{
+			name:  "poll interval above the limit",
+			poll:  20 * time.Minute,
+			check: unchanged,
+			want:  []string{"page 10:00", "page 10:20"},
+		},
+		{
+			name:      "page from a strategy without a check",
+			check:     unchanged,
+			pageFails: func(int) bool { return true },
+			fallback:  true,
+			want:      []string{"page 10:00", "page 10:05", "page 10:10", "page 10:15", "page 10:20", "page 10:25", "page 10:30"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := store.New(dir, []string{"odesa.json"})
+			if err != nil {
+				t.Fatalf("store.New: %v", err)
+			}
+			now := tc.start
+			if now.IsZero() {
+				now = time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+			}
+			kyiv, _ := time.LoadLocation("Europe/Kyiv")
+			end := now.Add(30 * time.Minute)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var (
+				got           []string
+				pages, checks int
+				lastUpdate    string
+				lastFile      []byte
+			)
+			readFile := func() []byte {
+				data, err := os.ReadFile(filepath.Join(dir, "odesa.json"))
+				if err != nil {
+					t.Fatalf("ReadFile: %v", err)
+				}
+				return data
+			}
+			checking := &checkingFetcher{
+				stubFetcher: stubFetcher{name: "http", fn: func(context.Context, string) (string, error) {
+					pages++
+					got = append(got, "page "+now.In(kyiv).Format("15:04"))
+					if tc.pageFails != nil && tc.pageFails(pages) {
+						return "", errors.New("offline")
+					}
+					lastUpdate = now.In(kyiv).Format("02.01.2006 15:04")
+					return validHTMLFor(now), nil
+				}},
+				unchanged: func(factUpdate string) (bool, error) {
+					checks++
+					got = append(got, "check "+now.In(kyiv).Format("15:04"))
+					if factUpdate != lastUpdate {
+						t.Errorf("check %d asks about %q, want %q", checks, factUpdate, lastUpdate)
+					}
+					lastFile = readFile()
+					return tc.check(checks)
+				},
+			}
+			fetchers := []fetch.Fetcher{checking}
+			if tc.fallback {
+				fetchers = append(fetchers, &stubFetcher{name: "lightpanda", fn: func(context.Context, string) (string, error) {
+					return validHTMLFor(now), nil
+				}})
+			}
+
+			sched := New(Options{
+				Store:        st,
+				PollInterval: tc.poll,
+				Now:          func() time.Time { return now },
+				Sleep: func(ctx context.Context, d time.Duration) error {
+					if strings.HasPrefix(got[len(got)-1], "check") && string(readFile()) != string(lastFile) {
+						t.Errorf("the file changed after %q", got[len(got)-1])
+					}
+					if now = now.Add(d); now.After(end) {
+						cancel()
+					}
+					return ctx.Err()
+				},
+				Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Regions: []RegionConfig{{Name: "odesa", File: "odesa.json", URL: "https://example.test/odesa", Fetchers: fetchers}},
+			})
+			if err := sched.Run(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got  %v\nwant %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScheduler_BannerIsNeverOlderThan15MinutesWhenAnotherRegionHangs(t *testing.T) {
+	st, err := store.New(t.TempDir(), []string{"odesa.json", "kyiv-region.json"})
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	now := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+	end := now.Add(6 * time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var pageTimes []time.Time
+	checks := 0
+	odesa := &checkingFetcher{
+		stubFetcher: stubFetcher{name: "http", fn: func(context.Context, string) (string, error) {
+			now = now.Add(2 * time.Second)
+			pageTimes = append(pageTimes, now)
+			return validHTMLFor(now), nil
+		}},
+		unchanged: func(string) (bool, error) { checks++; return true, nil },
+	}
+	kyiv := &stubFetcher{name: "lightpanda", fn: func(context.Context, string) (string, error) {
+		now = now.Add(defaultFetchTimeout)
+		return validHTMLFor(now), nil
+	}}
+
+	sched := New(Options{
+		Store: st,
+		Now:   func() time.Time { return now },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			if now = now.Add(d); now.After(end) {
+				cancel()
+			}
+			return ctx.Err()
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Regions: []RegionConfig{
+			{Name: "odesa", File: "odesa.json", URL: "https://example.test/odesa", Fetchers: []fetch.Fetcher{odesa}},
+			{Name: "kyiv-region", File: "kyiv-region.json", URL: "https://example.test/kyiv", Fetchers: []fetch.Fetcher{kyiv}},
+		},
+	})
+	if err := sched.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	for i := 1; i < len(pageTimes); i++ {
+		if age := pageTimes[i].Sub(pageTimes[i-1]); age > 15*time.Minute {
+			t.Fatalf("page %d came %v after the one before", i, age)
+		}
+	}
+	if checks <= len(pageTimes) {
+		t.Fatalf("got %d checks for %d pages, want more checks than pages", checks, len(pageTimes))
 	}
 }

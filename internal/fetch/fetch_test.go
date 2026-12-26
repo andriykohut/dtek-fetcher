@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -53,9 +54,111 @@ func TestHTTPFetcher_SuccessAndErrors(t *testing.T) {
 	}
 }
 
+func TestHTTPFetcher_KeepsCookiesWithinOneFetchOnly(t *testing.T) {
+	var withCookie []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := r.Cookie("visit")
+		withCookie = append(withCookie, err == nil)
+		if err != nil {
+			http.SetCookie(w, &http.Cookie{Name: "visit", Value: "1", Path: "/"})
+			http.Redirect(w, r, r.URL.Path, http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("page"))
+	}))
+	defer srv.Close()
+
+	f := NewHTTP("", 0)
+	for i := range 2 {
+		body, err := f.Fetch(context.Background(), srv.URL+"/shutdowns")
+		if err != nil || body != "page" {
+			t.Fatalf("Fetch %d: got %q, %v", i+1, body, err)
+		}
+	}
+	if want := []bool{false, true, false, true}; !slices.Equal(withCookie, want) {
+		t.Fatalf("requests with a cookie: got %v, want %v", withCookie, want)
+	}
+}
+
+func TestHTTPFetcher_Unchanged(t *testing.T) {
+	const pageHTML = `<html><head><meta name="csrf-token" content="a&amp;b=="><meta name="ajaxUrl" content="/ua/ajax"></head></html>`
+	cases := []struct {
+		name    string
+		status  int
+		answer  string
+		want    bool
+		wantErr bool
+	}{
+		{name: "same schedule", status: 200, answer: `{"result":false}`, want: true},
+		{name: "new schedule", status: 200, answer: `{"result":true,"fact":{"update":"26.12.2026 09:00"}}`},
+		{name: "false with an explanation", status: 200, answer: `{"result":false,"text":"error"}`},
+		{name: "expired session", status: 400, answer: `Bad Request (#400)`, wantErr: true},
+		{name: "check page", status: 200, answer: `<html><script src="/_Incapsula_Resource"></script></html>`, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ua/shutdowns" {
+					http.SetCookie(w, &http.Cookie{Name: "session", Value: "s1", Path: "/"})
+					_, _ = w.Write([]byte(pageHTML))
+					return
+				}
+				cookie, _ := r.Cookie("session")
+				if r.Method != http.MethodPost || r.URL.Path != "/ua/ajax" ||
+					cookie == nil || cookie.Value != "s1" ||
+					r.Header.Get("X-CSRF-Token") != "a&b==" ||
+					r.Header.Get("X-Requested-With") != "XMLHttpRequest" ||
+					r.Header.Get("User-Agent") != "custom-ua/1.0" ||
+					r.PostFormValue("method") != "checkDisconUpdate" ||
+					r.PostFormValue("update") != "26.12.2026 07:38" {
+					t.Errorf("unexpected check: %s %s, headers %v, form %v", r.Method, r.URL, r.Header, r.PostForm)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.answer))
+			}))
+			defer srv.Close()
+
+			f := NewHTTP("custom-ua/1.0", 0)
+			pageURL := srv.URL + "/ua/shutdowns"
+			if _, err := f.Fetch(context.Background(), pageURL); err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+			got, err := f.Unchanged(context.Background(), pageURL, "26.12.2026 07:38")
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("Unchanged: got %v, %v; want %v, error %v", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestHTTPFetcher_UnchangedNeedsTheSessionOfAPage(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte(`<html>no token</html>`))
+	}))
+	defer srv.Close()
+
+	f := NewHTTP("", 0)
+	if _, err := f.Unchanged(context.Background(), srv.URL, "26.12.2026 07:38"); err == nil {
+		t.Fatalf("expected an error before any Fetch")
+	}
+	if _, err := f.Fetch(context.Background(), srv.URL); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if _, err := f.Unchanged(context.Background(), srv.URL, "26.12.2026 07:38"); err == nil {
+		t.Fatalf("expected an error after a page without a token")
+	}
+	if requests != 1 {
+		t.Fatalf("got %d requests, want only the one of Fetch", requests)
+	}
+}
+
 type mockCDPState struct {
 	mu                 sync.Mutex
 	methods            []string
+	rejectBlockedURLs  bool
+	blockedURLs        string
 	versionHosts       []string
 	rejectCreateCtx    bool
 	hangNavigate       bool
@@ -140,6 +243,16 @@ func startMockCDPServer(t *testing.T, st *mockCDPState) *httptest.Server {
 				writeJSON(map[string]any{"id": req.ID, "result": map[string]any{"sessionId": "sess-1"}})
 			case "Page.enable":
 				writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "result": map[string]any{}})
+			case "Network.setBlockedURLs":
+				st.mu.Lock()
+				st.blockedURLs = string(req.Params)
+				reject := st.rejectBlockedURLs
+				st.mu.Unlock()
+				if reject {
+					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "error": map[string]any{"code": -32601, "message": "not found"}})
+				} else {
+					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "result": map[string]any{}})
+				}
 			case "Page.navigate":
 				writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "result": map[string]any{"frameId": "f-1"}})
 				if !hangNav {
@@ -265,6 +378,35 @@ func TestCDPFetcher_DirectWSLightpandaFallbackContext(t *testing.T) {
 	}
 	if st.disposedContext {
 		t.Fatalf("should not call disposeBrowserContext when createBrowserContext was unsupported")
+	}
+}
+
+func TestCDPFetcher_BlocksScriptsBeforeNavigating(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rejected=%v", reject), func(t *testing.T) {
+			st := &mockCDPState{
+				rejectBlockedURLs: reject,
+				html:              `<html><script>DisconSchedule.fact = {};</script></html>`,
+			}
+			srv := startMockCDPServer(t, st)
+			u, _ := url.Parse(srv.URL)
+			f := NewCDP("lightpanda", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{SettleTimeout: 50 * time.Millisecond})
+
+			html, err := f.Fetch(context.Background(), "https://example.test/shutdowns")
+			if err != nil || html != st.html {
+				t.Fatalf("Fetch: got %q, %v", html, err)
+			}
+
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			block, navigate := slices.Index(st.methods, "Network.setBlockedURLs"), slices.Index(st.methods, "Page.navigate")
+			if block < 0 || block > navigate {
+				t.Fatalf("expected Network.setBlockedURLs before Page.navigate, got %v", st.methods)
+			}
+			if !strings.Contains(st.blockedURLs, `{"block":true,"urlPattern":"*://*/dist/js/*"}`) {
+				t.Fatalf("unexpected parameters: %s", st.blockedURLs)
+			}
+		})
 	}
 }
 
