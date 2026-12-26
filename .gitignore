@@ -1,0 +1,15 @@
+# Build artifacts
+/dtek-fetcher
+*.exe
+*.test
+*.out
+
+# Local test data
+/data/
+*.env
+!.env.example
+.DS_Store
+
+# Notes and deployment files of one installation
+/docs/superpowers/
+/private/

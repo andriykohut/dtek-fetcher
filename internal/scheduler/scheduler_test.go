@@ -1,0 +1,235 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/andriykohut/dtek-fetcher/internal/fetch"
+	"github.com/andriykohut/dtek-fetcher/internal/store"
+)
+
+type stubFetcher struct {
+	name string
+	fn   func(ctx context.Context, url string) (string, error)
+}
+
+func (s *stubFetcher) Name() string { return s.name }
+func (s *stubFetcher) Fetch(ctx context.Context, url string) (string, error) {
+	return s.fn(ctx, url)
+}
+
+func validHTMLFor(t time.Time) string {
+	loc, _ := time.LoadLocation("Europe/Kyiv")
+	k := t.In(loc)
+	mid := time.Date(k.Year(), k.Month(), k.Day(), 0, 0, 0, 0, loc).Unix()
+	update := k.Format("02.01.2006 15:04")
+	return fmt.Sprintf(`<html><body><div class="m-attention__text">Працюємо</div><script>DisconSchedule.fact = {"update":"%s","today":%d,"data":[]};</script></body></html>`, update, mid)
+}
+
+func TestScheduler_FallbackStrategyOnCheckPageAndPreservesOldFileOnError(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir, []string{"odesa.json"})
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+
+	now := time.Date(2026, 12, 26, 7, 20, 0, 0, time.UTC)
+	var calls []string
+
+	httpStub := &stubFetcher{
+		name: "http",
+		fn: func(_ context.Context, _ string) (string, error) {
+			calls = append(calls, "http")
+			// 200 OK check page (212-byte style) without DisconSchedule.fact
+			return `<html><script src="/_Incapsula"></script></html>`, nil
+		},
+	}
+	cdpFail := false
+	cdpStub := &stubFetcher{
+		name: "lightpanda",
+		fn: func(_ context.Context, _ string) (string, error) {
+			calls = append(calls, "lightpanda")
+			if cdpFail {
+				return "", errors.New("network down")
+			}
+			return validHTMLFor(now), nil
+		},
+	}
+
+	sched := New(Options{
+		Store:        st,
+		PollInterval: 5 * time.Minute,
+		FetchTimeout: 5 * time.Second,
+		Now:          func() time.Time { return now },
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Regions: []RegionConfig{{
+			Name:     "odesa",
+			File:     "odesa.json",
+			URL:      "https://example.test/odesa",
+			Fetchers: []fetch.Fetcher{httpStub, cdpStub},
+		}},
+	})
+
+	// First run: http returns check page -> falls back to lightpanda -> writes valid file.
+	if err := sched.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce 1: %v", err)
+	}
+	if strings.Join(calls, ",") != "http,lightpanda" {
+		t.Fatalf("expected fallback order http,lightpanda; got %v", calls)
+	}
+	firstContent, err := os.ReadFile(filepath.Join(dir, "odesa.json"))
+	if err != nil {
+		t.Fatalf("ReadFile 1: %v", err)
+	}
+	if !strings.Contains(string(firstContent), `"readAt":"2026-12-26T07:20:00Z"`) {
+		t.Fatalf("unexpected first file: %s", string(firstContent))
+	}
+
+	// Second run fails on both strategies: old file must stay completely intact!
+	now = now.Add(5 * time.Minute)
+	cdpFail = true
+	if err := sched.RunOnce(context.Background()); err == nil {
+		t.Fatalf("expected RunOnce 2 to fail")
+	}
+	afterFailContent, err := os.ReadFile(filepath.Join(dir, "odesa.json"))
+	if err != nil {
+		t.Fatalf("ReadFile after fail: %v", err)
+	}
+	if string(afterFailContent) != string(firstContent) {
+		t.Fatalf("old file was modified on error:\ngot:  %s\nwant: %s", string(afterFailContent), string(firstContent))
+	}
+}
+
+func TestScheduler_BackoffProgressionAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir, []string{"odesa.json", "kyiv-region.json"})
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+
+	currentTime := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+	var (
+		mu             sync.Mutex
+		odesaTimes     []time.Time
+		kyivTimes      []time.Time
+		odesaAttempts  int
+		inFlight       int
+		maxConcurrency int
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	odesaFetcher := &stubFetcher{
+		name: "http",
+		fn: func(_ context.Context, _ string) (string, error) {
+			mu.Lock()
+			inFlight++
+			if inFlight > maxConcurrency {
+				maxConcurrency = inFlight
+			}
+			odesaTimes = append(odesaTimes, currentTime)
+			odesaAttempts++
+			attempt := odesaAttempts
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+			}()
+
+			// Fail 5 times (delays: 5m, 5m, 10m, 15m, 15m), then succeed on 6th, then succeed on 7th (5m later) and cancel.
+			if attempt <= 5 {
+				return "", errors.New("offline")
+			}
+			if attempt >= 7 {
+				cancel()
+			}
+			return validHTMLFor(currentTime), nil
+		},
+	}
+
+	kyivFetcher := &stubFetcher{
+		name: "http",
+		fn: func(_ context.Context, _ string) (string, error) {
+			mu.Lock()
+			inFlight++
+			if inFlight > maxConcurrency {
+				maxConcurrency = inFlight
+			}
+			kyivTimes = append(kyivTimes, currentTime)
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+			}()
+			return validHTMLFor(currentTime), nil
+		},
+	}
+
+	sched := New(Options{
+		Store:        st,
+		PollInterval: 5 * time.Minute,
+		Backoff:      DefaultBackoff(),
+		FetchTimeout: 5 * time.Second,
+		Now:          func() time.Time { return currentTime },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			currentTime = currentTime.Add(d)
+			return nil
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Regions: []RegionConfig{
+			{Name: "odesa", File: "odesa.json", URL: "https://example.test/odesa", Fetchers: []fetch.Fetcher{odesaFetcher}},
+			{Name: "kyiv-region", File: "kyiv-region.json", URL: "https://example.test/kyiv", Fetchers: []fetch.Fetcher{kyivFetcher}},
+		},
+	})
+
+	if err := sched.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if maxConcurrency != 1 {
+		t.Fatalf("expected strictly sequential execution (maxConcurrency=1), got %d", maxConcurrency)
+	}
+
+	// Verify Odesa failure backoff intervals: 5m, 5m, 10m, 15m, 15m, then reset to 5m after recovery!
+	wantDeltas := []time.Duration{
+		5 * time.Minute,
+		5 * time.Minute,
+		10 * time.Minute,
+		15 * time.Minute,
+		15 * time.Minute,
+		5 * time.Minute,
+	}
+	if len(odesaTimes) != len(wantDeltas)+1 {
+		t.Fatalf("expected %d odesa attempts, got %d (%v)", len(wantDeltas)+1, len(odesaTimes), odesaTimes)
+	}
+	for i, want := range wantDeltas {
+		got := odesaTimes[i+1].Sub(odesaTimes[i])
+		if got != want {
+			t.Fatalf("odesa interval %d: got %v, want %v", i, got, want)
+		}
+	}
+
+	// Verify Kyiv stayed independently on its 5m schedule while Odesa backed off.
+	for i := 1; i < len(kyivTimes); i++ {
+		if got := kyivTimes[i].Sub(kyivTimes[i-1]); got != 5*time.Minute {
+			t.Fatalf("kyiv interval %d: got %v, want 5m", i, got)
+		}
+	}
+}
