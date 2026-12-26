@@ -117,6 +117,12 @@ func ParsePage(htmlDoc string, readAt time.Time) (Result, error) {
 	}, nil
 }
 
+// HasFactObject reports whether htmlDoc contains a complete DisconSchedule.fact = {...} object literal.
+func HasFactObject(htmlDoc string) bool {
+	_, err := extractFactObject(htmlDoc)
+	return err == nil
+}
+
 // extractFactObject locates `DisconSchedule.fact = {...}` and finds the matching
 // closing brace by counting braces outside string literals.
 func extractFactObject(s string) ([]byte, error) {

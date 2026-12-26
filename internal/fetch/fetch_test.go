@@ -60,6 +60,9 @@ type mockCDPState struct {
 	rejectCreateCtx    bool
 	hangNavigate       bool
 	html               string
+	htmlSequence       []string
+	readyStates        []string
+	evalCount          int
 	closedTarget       bool
 	disposedContext    bool
 	calledBrowserClose bool
@@ -110,7 +113,6 @@ func startMockCDPServer(t *testing.T, st *mockCDPState) *httptest.Server {
 			}
 			rejectCtx := st.rejectCreateCtx
 			hangNav := st.hangNavigate
-			htmlResp := st.html
 			st.mu.Unlock()
 
 			writeJSON := func(v any) {
@@ -144,11 +146,35 @@ func startMockCDPServer(t *testing.T, st *mockCDPState) *httptest.Server {
 					writeJSON(map[string]any{"method": "Page.loadEventFired", "sessionId": req.SessionID, "params": map[string]any{"timestamp": 1.0}})
 				}
 			case "Runtime.evaluate":
+				var evalParams struct {
+					Expression string `json:"expression"`
+				}
+				_ = json.Unmarshal(req.Params, &evalParams)
+				st.mu.Lock()
+				respHTML := st.html
+				if len(st.htmlSequence) > 0 {
+					idx := st.evalCount
+					if idx >= len(st.htmlSequence) {
+						idx = len(st.htmlSequence) - 1
+					}
+					respHTML = st.htmlSequence[idx]
+				}
+				if len(st.readyStates) > 0 {
+					idx := st.evalCount
+					if idx >= len(st.readyStates) {
+						idx = len(st.readyStates) - 1
+					}
+					if st.readyStates[idx] == "loading" && strings.Contains(evalParams.Expression, "document.readyState") {
+						respHTML = ""
+					}
+				}
+				st.evalCount++
+				st.mu.Unlock()
 				writeJSON(map[string]any{
 					"id":        req.ID,
 					"sessionId": req.SessionID,
 					"result": map[string]any{
-						"result": map[string]any{"type": "string", "value": htmlResp},
+						"result": map[string]any{"type": "string", "value": respHTML},
 					},
 				})
 			case "Target.closeTarget":
@@ -275,5 +301,152 @@ func TestCDPFetcher_CleansUpTargetAndContextOnTimeout(t *testing.T) {
 	defer st.mu.Unlock()
 	if !st.closedTarget || !st.disposedContext {
 		t.Fatalf("expected cleanup on timeout: closedTarget=%v disposedContext=%v", st.closedTarget, st.disposedContext)
+	}
+}
+
+func TestCDPFetcher_ReturnsScheduleWithoutLoadEvent(t *testing.T) {
+	want := `<html><body><script>DisconSchedule.fact = {"update":"26.12.2026 07:38"};</script></body></html>`
+	st := &mockCDPState{
+		hangNavigate: true, // Page.loadEventFired never arrives (e.g. stuck tracker/image)
+		htmlSequence: []string{
+			`<html><head></head><body></body></html>`,
+			want,
+		},
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("chrome", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+		SettleTimeout: 500 * time.Millisecond,
+		PollInterval:  20 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	got, err := f.Fetch(ctx, "https://example.test/stuck-tracker")
+	if err != nil {
+		t.Fatalf("Fetch should succeed without Page.loadEventFired: %v", err)
+	}
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("Fetch took too long: %v", time.Since(start))
+	}
+}
+
+func TestCDPFetcher_WaitsForCompleteFactObject(t *testing.T) {
+	want := `<html><body><script>DisconSchedule.fact = {"update":"26.12.2026 07:38"};</script></body></html>`
+	st := &mockCDPState{
+		hangNavigate: true,
+		htmlSequence: []string{
+			`<html><body><script>DisconSchedule.fact = {"update":"26.12.2026`,
+			want,
+		},
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("chrome", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+		SettleTimeout: 500 * time.Millisecond,
+		PollInterval:  20 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	got, err := f.Fetch(ctx, "https://example.test/streaming")
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if got != want {
+		t.Fatalf("expected complete HTML after partial poll, got %q", got)
+	}
+}
+
+func TestCDPFetcher_CheckPageStopsAfterLoadAndSettle(t *testing.T) {
+	checkHTML := `<html><head><script src="/_Incapsula"></script></head><body></body></html>`
+	st := &mockCDPState{
+		html: checkHTML,
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("chrome", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+		SettleTimeout: 80 * time.Millisecond,
+		PollInterval:  20 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	got, err := f.Fetch(ctx, "https://example.test/check")
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if got != checkHTML {
+		t.Fatalf("got %q, want %q", got, checkHTML)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("check page waited too long (%v); should stop after load + settle", elapsed)
+	}
+}
+
+func TestCDPFetcher_HungAboutBlankTimesOutWithError(t *testing.T) {
+	st := &mockCDPState{
+		hangNavigate: true,
+		html:         `<html><head></head><body></body></html>`,
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("chrome", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+		SettleTimeout: 200 * time.Millisecond,
+		PollInterval:  20 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	if _, err := f.Fetch(ctx, "https://example.test/hung"); err == nil {
+		t.Fatalf("expected timeout error when navigation hangs on about:blank")
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.closedTarget || !st.disposedContext {
+		t.Fatalf("expected cleanup on timeout: closedTarget=%v disposedContext=%v", st.closedTarget, st.disposedContext)
+	}
+}
+
+func TestCDPFetcher_WaitsUntilDocumentReadyStateLeavesLoading(t *testing.T) {
+	partialWithoutBanner := `<html><body><script>DisconSchedule.fact = {"update":"26.12.2026 07:38"};</script></body></html>`
+	fullWithLateBanner := `<html><body><script>DisconSchedule.fact = {"update":"26.12.2026 07:38"};</script><div class="m-attention__text">Введені екстрені відключення.</div></body></html>`
+
+	st := &mockCDPState{
+		hangNavigate: true, // Page.loadEventFired never arrives (stuck image)
+		readyStates:  []string{"loading", "interactive"},
+		htmlSequence: []string{partialWithoutBanner, fullWithLateBanner},
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("chrome", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+		SettleTimeout: 500 * time.Millisecond,
+		PollInterval:  20 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	got, err := f.Fetch(ctx, "https://example.test/late-banner")
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if !strings.Contains(got, "Введені екстрені відключення.") {
+		t.Fatalf("lost late emergency banner while document was still loading; got %q", got)
 	}
 }

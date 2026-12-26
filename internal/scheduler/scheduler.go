@@ -207,12 +207,16 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) error {
 		attemptCtx := regionCtx
 		var attemptCancel context.CancelFunc
 
-		// When http precedes a fallback strategy, cap http so a slow response
-		// leaves most of the budget for the fallback.
-		if fetcher.Name() == "http" && i < len(region.Fetchers)-1 {
+		// When a strategy precedes fallbacks, split the remaining budget evenly so
+		// one hanging strategy cannot starve the rest; http keeps its tighter cap.
+		remainingStrategies := len(region.Fetchers) - i
+		if remainingStrategies > 1 {
 			if deadline, ok := regionCtx.Deadline(); ok {
 				remaining := time.Until(deadline)
-				capDur := min(fallbackHTTPMaxTimeout, remaining/2)
+				capDur := remaining / time.Duration(remainingStrategies)
+				if fetcher.Name() == "http" {
+					capDur = min(fallbackHTTPMaxTimeout, capDur)
+				}
 				if capDur > 0 {
 					attemptCtx, attemptCancel = context.WithTimeout(regionCtx, capDur)
 				}

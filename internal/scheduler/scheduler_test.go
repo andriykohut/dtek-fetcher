@@ -233,3 +233,154 @@ func TestScheduler_BackoffProgressionAndRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduler_HangingFirstBrowserLeavesTimeForSecondBrowser(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir, []string{"kyiv-region.json"})
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+
+	now := time.Date(2026, 12, 26, 7, 20, 0, 0, time.UTC)
+	var (
+		lightpandaRan time.Duration
+		chromeBudget  time.Duration
+		chromeCalled  bool
+	)
+
+	lightpandaStub := &stubFetcher{
+		name: "lightpanda",
+		fn: func(ctx context.Context, _ string) (string, error) {
+			start := time.Now()
+			<-ctx.Done()
+			lightpandaRan = time.Since(start)
+			return "", ctx.Err()
+		},
+	}
+	chromeStub := &stubFetcher{
+		name: "chrome",
+		fn: func(ctx context.Context, _ string) (string, error) {
+			chromeCalled = true
+			if dl, ok := ctx.Deadline(); ok {
+				chromeBudget = time.Until(dl)
+			}
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return validHTMLFor(now), nil
+		},
+	}
+
+	sched := New(Options{
+		Store:        st,
+		PollInterval: 5 * time.Minute,
+		FetchTimeout: 400 * time.Millisecond,
+		Now:          func() time.Time { return now },
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Regions: []RegionConfig{{
+			Name:     "kyiv-region",
+			File:     "kyiv-region.json",
+			URL:      "https://example.test/kyiv",
+			Fetchers: []fetch.Fetcher{lightpandaStub, chromeStub},
+		}},
+	})
+
+	if err := sched.RunOnce(context.Background()); err != nil {
+		t.Fatalf("expected chrome fallback to succeed after hanging lightpanda, got: %v", err)
+	}
+	if !chromeCalled {
+		t.Fatalf("expected chrome to be called")
+	}
+	if lightpandaRan < 120*time.Millisecond || lightpandaRan > 300*time.Millisecond {
+		t.Fatalf("expected lightpanda to run for ~200ms (half of 400ms), ran %v", lightpandaRan)
+	}
+	if chromeBudget < 100*time.Millisecond {
+		t.Fatalf("expected chrome to still have ~200ms budget, got %v", chromeBudget)
+	}
+}
+
+func TestScheduler_StrategyTimeoutBudgets(t *testing.T) {
+	now := time.Date(2026, 12, 26, 7, 20, 0, 0, time.UTC)
+
+	cases := []struct {
+		name       string
+		strategies []string
+		wantMin    []time.Duration
+		wantMax    []time.Duration
+	}{
+		{
+			name:       "http then lightpanda keeps 15s http cap",
+			strategies: []string{"http", "lightpanda"},
+			wantMin:    []time.Duration{14 * time.Second, 59 * time.Second},
+			wantMax:    []time.Duration{16 * time.Second, 61 * time.Second},
+		},
+		{
+			name:       "lightpanda then chrome splits 60s evenly",
+			strategies: []string{"lightpanda", "chrome"},
+			wantMin:    []time.Duration{29 * time.Second, 59 * time.Second},
+			wantMax:    []time.Duration{31 * time.Second, 61 * time.Second},
+		},
+		{
+			name:       "http then lightpanda then chrome caps http at 15s and splits remainder",
+			strategies: []string{"http", "lightpanda", "chrome"},
+			wantMin:    []time.Duration{14 * time.Second, 29 * time.Second, 59 * time.Second},
+			wantMax:    []time.Duration{16 * time.Second, 31 * time.Second, 61 * time.Second},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := store.New(dir, []string{"odesa.json"})
+			if err != nil {
+				t.Fatalf("store.New: %v", err)
+			}
+
+			budgets := make([]time.Duration, 0, len(tc.strategies))
+			fetchers := make([]fetch.Fetcher, 0, len(tc.strategies))
+			for i, name := range tc.strategies {
+				isLast := i == len(tc.strategies)-1
+				fetchers = append(fetchers, &stubFetcher{
+					name: name,
+					fn: func(ctx context.Context, _ string) (string, error) {
+						dl, ok := ctx.Deadline()
+						if !ok {
+							t.Fatalf("strategy %s missing deadline", name)
+						}
+						budgets = append(budgets, time.Until(dl))
+						if isLast {
+							return validHTMLFor(now), nil
+						}
+						return "", errors.New("fail fast")
+					},
+				})
+			}
+
+			sched := New(Options{
+				Store:        st,
+				PollInterval: 5 * time.Minute,
+				FetchTimeout: 60 * time.Second,
+				Now:          func() time.Time { return now },
+				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Regions: []RegionConfig{{
+					Name:     "odesa",
+					File:     "odesa.json",
+					URL:      "https://example.test/odesa",
+					Fetchers: fetchers,
+				}},
+			})
+
+			if err := sched.RunOnce(context.Background()); err != nil {
+				t.Fatalf("RunOnce: %v", err)
+			}
+			if len(budgets) != len(tc.strategies) {
+				t.Fatalf("got %d budgets, want %d", len(budgets), len(tc.strategies))
+			}
+			for i, got := range budgets {
+				if got < tc.wantMin[i] || got > tc.wantMax[i] {
+					t.Fatalf("strategy %d (%s) budget = %v, want [%v, %v]", i, tc.strategies[i], got, tc.wantMin[i], tc.wantMax[i])
+				}
+			}
+		})
+	}
+}

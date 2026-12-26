@@ -14,8 +14,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/andriykohut/dtek-fetcher/internal/parse"
 	"github.com/coder/websocket"
 )
+
+var errPageTooLarge = errors.New("page exceeds size limit")
 
 const (
 	defaultCDPSettleTimeout = 5 * time.Second
@@ -32,7 +35,7 @@ type CDPOptions struct {
 	// SettleTimeout bounds how long to wait after Page.loadEventFired for
 	// DisconSchedule.fact to appear in the DOM.
 	SettleTimeout time.Duration
-	// PollInterval controls how often the DOM is sampled during SettleTimeout.
+	// PollInterval controls how often the DOM is sampled while waiting for DisconSchedule.fact.
 	PollInterval time.Duration
 }
 
@@ -156,51 +159,122 @@ func (f *CDPFetcher) Fetch(ctx context.Context, targetURL string) (string, error
 		return "", fmt.Errorf("cdp Page.navigate: %w", err)
 	}
 
-	if err := client.waitForEvent(ctx, sessionID, "Page.loadEventFired"); err != nil {
-		return "", fmt.Errorf("cdp wait Page.loadEventFired: %w", err)
-	}
-
-	return f.readHTMLWithSettle(ctx, client, sessionID)
+	return f.readHTML(ctx, client, sessionID)
 }
 
-func (f *CDPFetcher) readHTMLWithSettle(ctx context.Context, client *cdpClient, sessionID string) (string, error) {
-	deadline := time.Now().Add(f.settleTimeout)
-	var lastHTML string
-	var lastErr error
+func (f *CDPFetcher) readHTML(ctx context.Context, client *cdpClient, sessionID string) (string, error) {
+	var (
+		lastHTML    string
+		lastErr     error
+		loadFired   bool
+		settleTimer *time.Timer
+		settleC     <-chan time.Time
+	)
+	defer func() {
+		if settleTimer != nil {
+			settleTimer.Stop()
+		}
+	}()
 
-	for {
+	startSettle := func() bool {
+		if loadFired {
+			return false
+		}
+		loadFired = true
+		settleTimer = time.NewTimer(f.settleTimeout)
+		settleC = settleTimer.C
+		return true
+	}
+
+	isLoadEvent := func(ev cdpEvent) bool {
+		return ev.Method == "Page.loadEventFired" && (ev.SessionID == "" || ev.SessionID == sessionID)
+	}
+
+	sample := func() (string, bool, error) {
 		htmlStr, err := evaluateOuterHTML(ctx, client, sessionID)
 		if err == nil {
-			lastHTML = htmlStr
-			lastErr = nil
-			if strings.Contains(htmlStr, "DisconSchedule.fact") {
-				return htmlStr, nil
+			if htmlStr != "" {
+				lastHTML = htmlStr
 			}
-		} else {
-			lastErr = err
+			lastErr = nil
+			if parse.HasFactObject(htmlStr) {
+				return htmlStr, true, nil
+			}
+			return "", false, nil
+		}
+		lastErr = err
+		if errors.Is(err, errPageTooLarge) {
+			return "", true, fmt.Errorf("cdp evaluate outerHTML: %w", err)
+		}
+		if ctx.Err() != nil {
+			return "", true, ctx.Err()
+		}
+		select {
+		case <-client.done:
+			return "", true, client.closedError()
+		default:
+		}
+		return "", false, nil
+	}
+
+	drainLoadEvent := func() bool {
+		justLoaded := false
+		for {
+			select {
+			case ev := <-client.events:
+				if isLoadEvent(ev) && startSettle() {
+					justLoaded = true
+				}
+			default:
+				return justLoaded
+			}
+		}
+	}
+
+	if htmlStr, done, err := sample(); done {
+		return htmlStr, err
+	}
+
+	pollTicker := time.NewTicker(f.pollInterval)
+	defer pollTicker.Stop()
+
+	for {
+		if drainLoadEvent() {
+			if htmlStr, done, err := sample(); done {
+				return htmlStr, err
+			}
 		}
 
-		if time.Now().After(deadline) {
+		select {
+		case ev := <-client.events:
+			if isLoadEvent(ev) && startSettle() {
+				if htmlStr, done, err := sample(); done {
+					return htmlStr, err
+				}
+			}
+		case <-pollTicker.C:
+			if htmlStr, done, err := sample(); done {
+				return htmlStr, err
+			}
+		case <-settleC:
+			if htmlStr, done, err := sample(); done {
+				return htmlStr, err
+			}
 			if lastErr != nil && lastHTML == "" {
 				return "", fmt.Errorf("cdp evaluate outerHTML: %w", lastErr)
 			}
 			return lastHTML, nil
-		}
-
-		select {
+		case <-client.done:
+			return "", client.closedError()
 		case <-ctx.Done():
-			if lastHTML != "" {
-				return lastHTML, nil
-			}
 			return "", ctx.Err()
-		case <-time.After(f.pollInterval):
 		}
 	}
 }
 
 func evaluateOuterHTML(ctx context.Context, client *cdpClient, sessionID string) (string, error) {
 	raw, err := client.call(ctx, sessionID, "Runtime.evaluate", map[string]any{
-		"expression":    "document.documentElement ? document.documentElement.outerHTML : ''",
+		"expression":    "document.readyState === 'loading' || !document.documentElement ? '' : document.documentElement.outerHTML",
 		"returnByValue": true,
 	})
 	if err != nil {
@@ -226,7 +300,7 @@ func evaluateOuterHTML(ctx context.Context, client *cdpClient, sessionID string)
 		return "", fmt.Errorf("unexpected Runtime.evaluate result type %q", evalRes.Result.Type)
 	}
 	if len(s) > DefaultMaxHTMLBytes {
-		return "", fmt.Errorf("page exceeds %d byte limit", DefaultMaxHTMLBytes)
+		return "", fmt.Errorf("%w (%d bytes)", errPageTooLarge, DefaultMaxHTMLBytes)
 	}
 	return s, nil
 }
@@ -482,25 +556,14 @@ func (c *cdpClient) call(ctx context.Context, sessionID, method string, params a
 	}
 }
 
-func (c *cdpClient) waitForEvent(ctx context.Context, sessionID, method string) error {
-	for {
-		select {
-		case ev := <-c.events:
-			if ev.Method == method && (ev.SessionID == "" || ev.SessionID == sessionID) {
-				return nil
-			}
-		case <-c.done:
-			c.mu.Lock()
-			err := c.closedErr
-			c.mu.Unlock()
-			if err != nil {
-				return err
-			}
-			return errors.New("cdp connection closed while waiting for event")
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+func (c *cdpClient) closedError() error {
+	c.mu.Lock()
+	err := c.closedErr
+	c.mu.Unlock()
+	if err != nil {
+		return err
 	}
+	return errors.New("cdp connection closed")
 }
 
 func (c *cdpClient) removePending(id int64) {
