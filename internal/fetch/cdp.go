@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/andriykohut/dtek-fetcher/internal/parse"
+	"github.com/andriykohut/outages-fetcher/internal/parse"
 	"github.com/coder/websocket"
 )
 

@@ -14,8 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andriykohut/dtek-fetcher/internal/fetch"
-	"github.com/andriykohut/dtek-fetcher/internal/store"
+	"github.com/andriykohut/outages-fetcher/internal/fetch"
+	"github.com/andriykohut/outages-fetcher/internal/parse"
+	"github.com/andriykohut/outages-fetcher/internal/store"
 )
 
 type stubFetcher struct {
@@ -582,5 +583,134 @@ func TestScheduler_BannerIsNeverOlderThan15MinutesWhenAnotherRegionHangs(t *test
 	}
 	if checks <= len(pageTimes) {
 		t.Fatalf("got %d checks for %d pages, want more checks than pages", checks, len(pageTimes))
+	}
+}
+
+// confirmedRegion is a region whose page is a word, which is also what the page says. An empty page is an error.
+type confirmedRegion struct {
+	page, second string
+	secondErr    error
+	secondReads  int
+	written      []string
+	now          time.Time
+	sched        *Scheduler
+}
+
+func (r *confirmedRegion) WriteAtomic(_ string, data []byte) error {
+	r.written = append(r.written, string(data))
+	return nil
+}
+
+func newConfirmedRegion() *confirmedRegion {
+	r := &confirmedRegion{now: time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)}
+	first := &stubFetcher{name: "lightpanda", fn: func(context.Context, string) (string, error) { return r.page, nil }}
+	second := &stubFetcher{name: "second", fn: func(context.Context, string) (string, error) {
+		r.secondReads++
+		return r.second, r.secondErr
+	}}
+	r.sched = New(Options{
+		Store:  r,
+		Now:    func() time.Time { return r.now },
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Regions: []RegionConfig{{
+			Name:     "zhytomyr",
+			File:     "zhytomyr.json",
+			URL:      "https://example.test/zhytomyr",
+			Fetchers: []fetch.Fetcher{first},
+			Parse: func(page string, readAt time.Time) (parse.Result, error) {
+				if page == "" {
+					return parse.Result{}, errors.New("empty page")
+				}
+				return parse.Result{JSON: []byte(readAt.Format("15:04 ") + page), Content: page}, nil
+			},
+			Confirm: second,
+		}},
+	})
+	return r
+}
+
+// poll reads the region as Run does, five minutes after the last time, and returns the error.
+func (r *confirmedRegion) poll(last *pageRead) error {
+	r.now = r.now.Add(5 * time.Minute)
+	page, err := r.sched.runRegion(context.Background(), r.sched.regions[0], *last)
+	*last = page
+	return err
+}
+
+func TestScheduler_ConfirmsOnlyChanges(t *testing.T) {
+	r := newConfirmedRegion()
+	var last pageRead
+
+	r.page, r.second = "A", "A"
+	for range 3 {
+		if err := r.poll(&last); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.secondReads != 1 {
+		t.Fatalf("%d second reads of an unchanged page", r.secondReads)
+	}
+
+	r.page, r.second = "B", "B"
+	if err := r.poll(&last); err != nil {
+		t.Fatal(err)
+	}
+	if r.secondReads != 2 {
+		t.Fatalf("%d second reads after a change", r.secondReads)
+	}
+	if want := []string{"15:05 A", "15:10 A", "15:15 A", "15:20 B"}; !slices.Equal(r.written, want) {
+		t.Fatalf("written %q", r.written)
+	}
+}
+
+func TestScheduler_WritesNothingUnconfirmed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		second string
+		err    error
+		reason string
+	}{
+		"other hours":     {second: "false", reason: "lightpanda and second read different schedules"},
+		"no second page":  {err: errors.New("timed out"), reason: "timed out"},
+		"bad second page": {second: "", reason: "empty page"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newConfirmedRegion()
+			var last pageRead
+			r.page, r.second = "A", "A"
+			if err := r.poll(&last); err != nil {
+				t.Fatal(err)
+			}
+
+			r.page, r.second, r.secondErr = "B", tc.second, tc.err
+			for range 2 {
+				if err := r.poll(&last); err == nil || !strings.Contains(err.Error(), tc.reason) {
+					t.Fatalf("got %v, want %q", err, tc.reason)
+				}
+			}
+			if !slices.Equal(r.written, []string{"15:05 A"}) || r.secondReads != 3 {
+				t.Fatalf("written %q with %d second reads", r.written, r.secondReads)
+			}
+		})
+	}
+}
+
+// After an error nothing is known to be confirmed, also when the page is back to what it was.
+func TestScheduler_ConfirmsAgainAfterAnError(t *testing.T) {
+	r := newConfirmedRegion()
+	var last pageRead
+	r.page, r.second = "A", "A"
+	if err := r.poll(&last); err != nil {
+		t.Fatal(err)
+	}
+	r.page = ""
+	if err := r.poll(&last); err == nil {
+		t.Fatal("expected an error")
+	}
+	r.page = "A"
+	if err := r.poll(&last); err != nil {
+		t.Fatal(err)
+	}
+	if r.secondReads != 2 {
+		t.Fatalf("%d second reads", r.secondReads)
 	}
 }

@@ -1,7 +1,7 @@
 services:
-  dtek-fetcher:
+  outages-fetcher:
     build: .
-    image: dtek-fetcher:local
+    image: outages-fetcher:local
     restart: unless-stopped
     mem_limit: 64m
     memswap_limit: 64m
@@ -17,9 +17,11 @@ services:
       ODESA_STRATEGIES: ${ODESA_STRATEGIES:-http,lightpanda}
       KYIV_REGION_URL: ${KYIV_REGION_URL:-https://www.dtek-krem.com.ua/ua/shutdowns}
       KYIV_REGION_STRATEGIES: ${KYIV_REGION_STRATEGIES:-lightpanda}
+      ZHYTOMYR_URL: ${ZHYTOMYR_URL:-https://www.ztoe.com.ua/unhooking-search.php}
+      ZHYTOMYR_STRATEGIES: ${ZHYTOMYR_STRATEGIES:-off}
       LIGHTPANDA_CDP_URL: ${LIGHTPANDA_CDP_URL:-ws://lightpanda:9222}
       CHROME_CDP_URL: ${CHROME_CDP_URL:-http://chrome:9222}
-      USER_AGENT: ${USER_AGENT:-dtek-fetcher/0.1}
+      USER_AGENT: ${USER_AGENT:-outages-fetcher/0.1}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       - dtek-data:/data

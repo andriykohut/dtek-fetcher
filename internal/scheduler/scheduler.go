@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andriykohut/dtek-fetcher/internal/fetch"
-	"github.com/andriykohut/dtek-fetcher/internal/parse"
+	"github.com/andriykohut/outages-fetcher/internal/fetch"
+	"github.com/andriykohut/outages-fetcher/internal/parse"
 )
 
 const (
@@ -32,6 +32,7 @@ type pageRead struct {
 	at         time.Time
 	factUpdate string
 	checker    updateChecker // nil if the strategy that loaded the page has no check
+	confirmed  string        // the content that RegionConfig.Confirm has read too
 }
 
 // FileWriter writes validated schedule bytes atomically.
@@ -39,12 +40,17 @@ type FileWriter interface {
 	WriteAtomic(filename string, data []byte) error
 }
 
-// RegionConfig defines one DTEK region to poll and its ordered strategy chain.
+// RegionConfig defines one region to poll and its ordered strategy chain.
 type RegionConfig struct {
 	Name     string
 	File     string
 	URL      string
 	Fetchers []fetch.Fetcher
+	// Parse makes the file from the page. Nil stands for parse.ParsePage, for the pages of DTEK.
+	Parse func(page string, readAt time.Time) (parse.Result, error)
+	// Confirm loads the page a second time whenever its content has changed. The file is written only if both have the
+	// same content. Nil means that one reading is enough.
+	Confirm fetch.Fetcher
 }
 
 // Options configures a Scheduler.
@@ -124,7 +130,7 @@ func New(opts Options) *Scheduler {
 func (s *Scheduler) RunOnce(ctx context.Context) error {
 	var errs []error
 	for _, r := range s.regions {
-		if _, err := s.runRegion(ctx, r); err != nil {
+		if _, err := s.runRegion(ctx, r, pageRead{}); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", r.Name, err))
 		}
 	}
@@ -167,7 +173,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				}
 				continue
 			}
-			page, err := s.runRegion(ctx, region)
+			page, err := s.runRegion(ctx, region, pages[i])
 			pages[i] = page
 			if err != nil {
 				failures[i]++
@@ -244,10 +250,16 @@ func (s *Scheduler) unchanged(ctx context.Context, region RegionConfig, page pag
 	return same
 }
 
-// runRegion loads the region's page and writes its file. The returned pageRead is zero after an error.
-func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) (pageRead, error) {
+// runRegion loads the region's page and writes its file. The returned pageRead is zero after an error. last is the one of
+// the run before.
+func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig, last pageRead) (pageRead, error) {
 	if len(region.Fetchers) == 0 {
 		return pageRead{}, errors.New("no fetch strategies configured")
+	}
+
+	parsePage := region.Parse
+	if parsePage == nil {
+		parsePage = parse.ParsePage
 	}
 
 	regionCtx, regionCancel := context.WithTimeout(ctx, s.fetchTimeout)
@@ -289,7 +301,7 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) (pageRea
 			continue
 		}
 
-		res, parseErr := parse.ParsePage(htmlDoc, s.now())
+		res, parseErr := parsePage(htmlDoc, s.now())
 		if parseErr != nil {
 			attemptErrs = append(attemptErrs, fmt.Sprintf("%s parse: %v", fetcher.Name(), parseErr))
 			s.logger.Warn("strategy returned unusable page",
@@ -308,6 +320,12 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) (pageRea
 			)
 		}
 
+		if region.Confirm != nil && res.Content != last.confirmed {
+			if err := confirm(regionCtx, region, parsePage, fetcher.Name(), res.Content, s.now()); err != nil {
+				return pageRead{}, err
+			}
+		}
+
 		if err := s.store.WriteAtomic(region.File, res.JSON); err != nil {
 			return pageRead{}, fmt.Errorf("write %s: %w", region.File, err)
 		}
@@ -321,10 +339,33 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig) (pageRea
 			"bytes", len(res.JSON),
 		)
 		checker, _ := fetcher.(updateChecker)
-		return pageRead{at: startedAt, factUpdate: res.FactUpdate, checker: checker}, nil
+		return pageRead{at: startedAt, factUpdate: res.FactUpdate, checker: checker, confirmed: res.Content}, nil
 	}
 
 	return pageRead{}, errors.New(strings.Join(attemptErrs, "; "))
+}
+
+// confirm returns an error unless region.Confirm reads the same content from the page as the strategy first did.
+func confirm(
+	ctx context.Context,
+	region RegionConfig,
+	parsePage func(string, time.Time) (parse.Result, error),
+	first, content string,
+	now time.Time,
+) error {
+	second := region.Confirm.Name()
+	page, err := region.Confirm.Fetch(ctx, region.URL)
+	if err != nil {
+		return fmt.Errorf("confirm with %s: %w", second, err)
+	}
+	res, err := parsePage(page, now)
+	if err != nil {
+		return fmt.Errorf("confirm with %s: %w", second, err)
+	}
+	if res.Content != content {
+		return fmt.Errorf("%s and %s read different schedules: %s and %s", first, second, content, res.Content)
+	}
+	return nil
 }
 
 func defaultSleep(ctx context.Context, d time.Duration) error {

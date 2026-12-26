@@ -1,5 +1,5 @@
 # Build artifacts
-/dtek-fetcher
+/outages-fetcher
 *.exe
 *.test
 *.out
