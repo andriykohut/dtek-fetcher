@@ -1,22 +1,23 @@
 # dtek-fetcher
 
-Reads the public shutdown schedules of two DTEK networks and serves them as JSON files for the server of [outages](https://github.com/andriykohut/outages), an app that shows Ukrainian power outage schedules.
+Reads the public shutdown schedules of two DTEK networks and of Zhytomyroblenergo and serves them as JSON files for the server of [outages](https://github.com/andriykohut/outages), an app that shows Ukrainian power outage schedules.
 
 | Region | Page | File |
 |---|---|---|
 | Odesa oblast | [dtek-oem.com.ua](https://www.dtek-oem.com.ua/ua/shutdowns) | `odesa.json` |
 | Kyiv oblast | [dtek-krem.com.ua](https://www.dtek-krem.com.ua/ua/shutdowns) | `kyiv-region.json` |
+| Zhytomyr oblast, off by default | [ztoe.com.ua](https://www.ztoe.com.ua/unhooking-search.php) | `zhytomyr.json` |
 
-This is an independent project. It is not affiliated with or endorsed by DTEK.
+This is an independent project. It is not affiliated with or endorsed by DTEK or Zhytomyroblenergo.
 
 ## How it works
 
-- Every five minutes it reads the two regions, one after the other. After a failure it waits 5, 5, 10 and then 15 minutes, for each region on its own.
+- Every five minutes it reads the regions, one after the other. After a failure it waits 5, 5, 10 and then 15 minutes, for each region on its own.
 - To go easy on DTEK's servers, `http` loads the whole page only about every 13 minutes, and at the start of a day. In between it sends the small request with which the page itself looks for a new schedule, and loads the page unless the answer is "no change". That answer leaves out the banner, so a new banner can be noticed up to 15 minutes late.
 - `lightpanda` loads the whole page every time, but not its scripts.
-- It takes the schedule (`DisconSchedule.fact`) and the text of the banner from the page and checks them strictly. The format is described in [`DtekFileParser`](https://github.com/andriykohut/outages/blob/main/core/src/main/kotlin/party/orlyk/outages/core/source/dtek/DtekFileParser.kt).
+- From DTEK's pages it takes the schedule (`DisconSchedule.fact`) and the text of the banner and checks them strictly. The format is described in [`DtekFileParser`](https://github.com/andriykohut/outages/blob/main/core/src/main/kotlin/party/orlyk/outages/core/source/dtek/DtekFileParser.kt).
 - A page that passes replaces the region's file in one step. After an error, or if nothing has changed, the old file stays, with the old time in `readAt`, so a reader can see how old it is.
-- It serves only the two files and `/healthz`. `/healthz` says that the process runs, not that the files are fresh.
+- It serves only these files and `/healthz`. `/healthz` says that the process runs, not that the files are fresh.
 
 Each region has a list of ways to load its page, which are tried in order:
 
@@ -26,6 +27,18 @@ Each region has a list of ways to load its page, which are tried in order:
 | `lightpanda` | [Lightpanda](https://github.com/lightpanda-io/browser), a small headless browser |
 | `chrome` | Any Chrome with an open DevTools port |
 | `off` | Nothing: the region is not read |
+
+### Zhytomyr oblast
+
+The site of Zhytomyroblenergo gives some programs a table with other hours, which has the right day and form. So one reading does not show whether its hours are right:
+
+- A browser (`lightpanda` or `chrome`) reads the page every five minutes.
+- When it says something new, a plain request with its own fixed User-Agent reads it too. The file is written only if both say the same. Otherwise the old file stays, as after any error, and the log has both tables.
+- This does not help if both get the same wrong table. Compare the file with the page in your own browser now and then.
+
+The site's `robots.txt` asks programs not to read this page, and the site answers only some networks, many data centres not among them. That is why the region is off unless you set `ZHYTOMYR_STRATEGIES`. `ZHYTOMYR_URL` can lead to the site through a network that it answers.
+
+The file is described in [`ZhytomyrFileParser`](https://github.com/andriykohut/outages/tree/main/core/src/main/kotlin/party/orlyk/outages/core/source/zhytomyr).
 
 ## Run it
 
@@ -58,6 +71,8 @@ Copy `.env.example` to `.env` to change them.
 |---|---|---|
 | `ODESA_STRATEGIES` | `http,lightpanda` | How to load the page of Odesa oblast |
 | `KYIV_REGION_STRATEGIES` | `lightpanda` | How to load the page of Kyiv oblast |
+| `ZHYTOMYR_STRATEGIES` | `off` | How to load the page of Zhytomyr oblast: `lightpanda`, `chrome` or both |
+| `ZHYTOMYR_URL` | the page above | Address of the page of Zhytomyr oblast |
 | `POLL_INTERVAL` | `5m` | Time between two reads |
 | `FETCH_TIMEOUT` | `60s` | Limit for one region, over all its strategies |
 | `CDP_SETTLE_TIMEOUT` | `5s` | How long a browser waits for the schedule after the page has loaded |
@@ -68,7 +83,7 @@ Copy `.env.example` to `.env` to change them.
 
 ## Use it with the outages server
 
-Set `DTEK_FILES_URL` of the server to the address of this program, for example `http://127.0.0.1:8790`. The server ignores files that are older than 20 minutes. `ops/prometheus-alerts.yml` has an alert for that.
+Set `DTEK_FILES_URL` of the server to the address of this program, for example `http://127.0.0.1:8790`, and `ZHYTOMYR_FILE_URL` to that of its file, for example `http://127.0.0.1:8790/zhytomyr.json`. The server ignores files that are older than 20 minutes. `ops/prometheus-alerts.yml` has an alert for that, for DTEK's two regions.
 
 ## Development
 

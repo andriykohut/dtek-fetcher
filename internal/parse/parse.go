@@ -57,6 +57,9 @@ type Result struct {
 	AttentionMissing bool
 	FactUpdate       string
 	DayCount         int
+	// Content is what the page says, without the time of the reading, to compare two readings of the page.
+	// It is empty for the pages of DTEK, which are not compared.
+	Content string
 }
 
 type outputDocument struct {
@@ -270,9 +273,14 @@ func validateFact(raw []byte, readAt time.Time) (string, int, error) {
 	}
 }
 
+// Day returns the day of t in Kyiv, such as 2026-12-26.
+func Day(t time.Time) string {
+	return t.In(kyivLoc).Format(time.DateOnly)
+}
+
 // SameDay reports whether a and b are on the same day in Kyiv.
 func SameDay(a, b time.Time) bool {
-	return a.In(kyivLoc).Format(time.DateOnly) == b.In(kyivLoc).Format(time.DateOnly)
+	return Day(a) == Day(b)
 }
 
 func parseKyivMidnight(secStr string) (time.Time, error) {

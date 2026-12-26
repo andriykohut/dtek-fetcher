@@ -17,6 +17,7 @@ import (
 	"github.com/andriykohut/dtek-fetcher/internal/parse"
 	"github.com/andriykohut/dtek-fetcher/internal/scheduler"
 	"github.com/andriykohut/dtek-fetcher/internal/store"
+	"github.com/andriykohut/dtek-fetcher/internal/ztoe"
 )
 
 const (
@@ -27,10 +28,15 @@ const (
 	defaultCDPSettle        = 5 * time.Second
 	defaultOdesaURL         = "https://www.dtek-oem.com.ua/ua/shutdowns"
 	defaultKyivRegionURL    = "https://www.dtek-krem.com.ua/ua/shutdowns"
+	defaultZhytomyrURL      = "https://www.ztoe.com.ua/unhooking-search.php"
 	defaultLightpandaURL    = "ws://lightpanda:9222"
 	defaultChromeURL        = "http://chrome:9222"
 	defaultUserAgent        = "dtek-fetcher/0.1"
 	httpShutdownGracePeriod = 5 * time.Second
+
+	// zhytomyrUserAgent does not follow USER_AGENT: Zhytomyroblenergo's site gives names that begin with "outages" a
+	// table with other hours (seen on 2026-12-26).
+	zhytomyrUserAgent = "dtek-fetcher/0.1"
 )
 
 type config struct {
@@ -96,6 +102,8 @@ func loadConfig(getenv func(string) string) (config, error) {
 		defaultURL    string
 		stratKey      string
 		defaultStrats string
+		parse         func(page string, readAt time.Time) (parse.Result, error)
+		confirm       fetch.Fetcher
 	}
 	specs := []regionSpec{
 		{
@@ -113,6 +121,16 @@ func loadConfig(getenv func(string) string) (config, error) {
 			defaultURL:    defaultKyivRegionURL,
 			stratKey:      "KYIV_REGION_STRATEGIES",
 			defaultStrats: "lightpanda",
+		},
+		{
+			name:          "zhytomyr",
+			file:          "zhytomyr.json",
+			urlKey:        "ZHYTOMYR_URL",
+			defaultURL:    defaultZhytomyrURL,
+			stratKey:      "ZHYTOMYR_STRATEGIES",
+			defaultStrats: "off",
+			parse:         ztoe.Parse,
+			confirm:       fetch.NewHTTP(zhytomyrUserAgent, fetch.DefaultMaxHTMLBytes),
 		},
 	}
 
@@ -135,6 +153,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 			if !ok {
 				return config{}, fmt.Errorf("unknown strategy %q in %s (allowed: http, lightpanda, chrome, off)", name, sp.stratKey)
 			}
+			if sp.confirm != nil && name == sp.confirm.Name() {
+				return config{}, fmt.Errorf("strategy %q in %s is the one that confirms the others", name, sp.stratKey)
+			}
 			fetchers = append(fetchers, f)
 		}
 		if len(fetchers) == 0 {
@@ -145,6 +166,8 @@ func loadConfig(getenv func(string) string) (config, error) {
 			File:     sp.file,
 			URL:      strOr(sp.urlKey, sp.defaultURL),
 			Fetchers: fetchers,
+			Parse:    sp.parse,
+			Confirm:  sp.confirm,
 		})
 	}
 
@@ -195,7 +218,7 @@ func main() {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
 
-	st, err := store.New(cfg.DataDir, []string{"odesa.json", "kyiv-region.json"})
+	st, err := store.New(cfg.DataDir, []string{"odesa.json", "kyiv-region.json", "zhytomyr.json"})
 	if err != nil {
 		logger.Error("init store failed", "err", err)
 		os.Exit(1)

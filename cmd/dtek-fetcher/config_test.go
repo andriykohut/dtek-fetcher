@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -67,5 +70,50 @@ func TestLoadConfig_RejectsUnknownStrategy(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("expected error for unknown strategy")
+	}
+}
+
+func TestLoadConfig_ZhytomyrIsReadTwice(t *testing.T) {
+	var agent string
+	site := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { agent = r.UserAgent() }))
+	defer site.Close()
+	env := map[string]string{
+		"ZHYTOMYR_STRATEGIES": "lightpanda,chrome",
+		"ZHYTOMYR_URL":        site.URL,
+		"USER_AGENT":          "outages-fetcher/0.1",
+	}
+	cfg, err := loadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Regions) != 3 {
+		t.Fatalf("%d regions", len(cfg.Regions))
+	}
+	r := cfg.Regions[2]
+	if r.Name != "zhytomyr" || r.File != "zhytomyr.json" || r.URL != site.URL || len(r.Fetchers) != 2 {
+		t.Fatalf("unexpected region: %+v", r)
+	}
+	if _, err := r.Parse(`<h3>Графіки погодинних відключень не діють</h3>`, time.Now()); err != nil {
+		t.Fatalf("not the parser of Zhytomyr's page: %v", err)
+	}
+	if _, err := r.Confirm.Fetch(context.Background(), r.URL); err != nil {
+		t.Fatal(err)
+	}
+	if agent != "dtek-fetcher/0.1" {
+		t.Fatalf("confirmed as %q", agent)
+	}
+}
+
+func TestLoadConfig_ZhytomyrNeedsABrowser(t *testing.T) {
+	for _, strategies := range []string{"http", "lightpanda,http"} {
+		_, err := loadConfig(func(k string) string {
+			if k == "ZHYTOMYR_STRATEGIES" {
+				return strategies
+			}
+			return ""
+		})
+		if err == nil {
+			t.Fatalf("accepted %q", strategies)
+		}
 	}
 }
