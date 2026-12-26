@@ -11,9 +11,11 @@ This is an independent project. It is not affiliated with or endorsed by DTEK.
 
 ## How it works
 
-- Every five minutes it loads the two pages, one after the other. After a failure it waits 5, 5, 10 and then 15 minutes, for each region on its own.
+- Every five minutes it reads the two regions, one after the other. After a failure it waits 5, 5, 10 and then 15 minutes, for each region on its own.
+- To go easy on DTEK's servers, `http` loads the whole page only about every 13 minutes, and at the start of a day. In between it sends the small request with which the page itself looks for a new schedule, and loads the page unless the answer is "no change". That answer leaves out the banner, so a new banner can be noticed up to 15 minutes late.
+- `lightpanda` loads the whole page every time, but not its scripts.
 - It takes the schedule (`DisconSchedule.fact`) and the text of the banner from the page and checks them strictly. The format is described in [`DtekFileParser`](https://github.com/andriykohut/outages/blob/main/core/src/main/kotlin/party/orlyk/outages/core/source/dtek/DtekFileParser.kt).
-- A page that passes replaces the region's file in one step. After an error the old file stays, with the old time in `readAt`, so a reader can see how old it is.
+- A page that passes replaces the region's file in one step. After an error, or if nothing has changed, the old file stays, with the old time in `readAt`, so a reader can see how old it is.
 - It serves only the two files and `/healthz`. `/healthz` says that the process runs, not that the files are fresh.
 
 Each region has a list of ways to load its page, which are tried in order:

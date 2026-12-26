@@ -18,7 +18,20 @@ import (
 	"github.com/coder/websocket"
 )
 
-var errPageTooLarge = errors.New("page exceeds size limit")
+var (
+	errPageTooLarge = errors.New("page exceeds size limit")
+
+	// blockedURLs are the scripts of DTEK's pages. The schedule and the banner are in the page itself. Imperva's check
+	// under /_Incapsula_Resource must stay allowed: without it a browser doesn't get the page.
+	// Lightpanda doesn't match a pattern with the port ":*" to a URL with the default port.
+	blockedURLs = []string{
+		"*://*/assets/*",
+		"*://*/dist/js/*",
+		"*://*/src/js/*",
+		"*://*.googletagmanager.com/*",
+		"*://*.hotjar.com/*",
+	}
+)
 
 const (
 	defaultCDPSettleTimeout = 5 * time.Second
@@ -153,6 +166,16 @@ func (f *CDPFetcher) Fetch(ctx context.Context, targetURL string) (string, error
 
 	if _, err := client.call(ctx, sessionID, "Page.enable", map[string]any{}); err != nil && !isCDPMethodError(err) {
 		return "", fmt.Errorf("cdp Page.enable: %w", err)
+	}
+
+	// Chrome accepts this but blocks nothing without Network.enable, whose events would push Page.loadEventFired out of
+	// the client's buffer.
+	patterns := make([]map[string]any, len(blockedURLs))
+	for i, p := range blockedURLs {
+		patterns[i] = map[string]any{"urlPattern": p, "block": true}
+	}
+	if _, err := client.call(ctx, sessionID, "Network.setBlockedURLs", map[string]any{"urlPatterns": patterns}); err != nil && !isCDPMethodError(err) {
+		return "", fmt.Errorf("cdp Network.setBlockedURLs: %w", err)
 	}
 
 	if _, err := client.call(ctx, sessionID, "Page.navigate", map[string]any{"url": targetURL}); err != nil {
