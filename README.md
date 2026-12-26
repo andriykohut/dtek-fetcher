@@ -1,4 +1,4 @@
-# dtek-fetcher
+# outages-fetcher
 
 Reads the public shutdown schedules of two DTEK networks and of Zhytomyroblenergo and serves them as JSON files for the server of [outages](https://github.com/andriykohut/outages), an app that shows Ukrainian power outage schedules.
 
@@ -52,15 +52,15 @@ This starts the fetcher and Lightpanda. The files are served on 127.0.0.1 only.
 To read each page once and stop:
 
 ```sh
-docker compose run --rm dtek-fetcher --once
+docker compose run --rm outages-fetcher --once
 ```
 
 To check a page that you saved from a browser, without any network:
 
 ```sh
-go run ./cmd/dtek-fetcher --parse-file saved.html
+go run ./cmd/outages-fetcher --parse-file saved.html
 # For a page of another day, give the time when it was saved:
-go run ./cmd/dtek-fetcher --parse-file saved.html --read-at 2026-12-26T07:20:03Z
+go run ./cmd/outages-fetcher --parse-file saved.html --read-at 2026-12-26T07:20:03Z
 ```
 
 ## Settings
@@ -78,7 +78,7 @@ Copy `.env.example` to `.env` to change them.
 | `CDP_SETTLE_TIMEOUT` | `5s` | How long a browser waits for the schedule after the page has loaded |
 | `LIGHTPANDA_CDP_URL` | `ws://lightpanda:9222` | Address of Lightpanda |
 | `CHROME_CDP_URL` | `http://chrome:9222` | Address of Chrome |
-| `USER_AGENT` | `dtek-fetcher/0.1` | Sent by `http` |
+| `USER_AGENT` | `outages-fetcher/0.1` | Sent by `http` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
 ## Use it with the outages server

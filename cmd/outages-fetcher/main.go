@@ -13,11 +13,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/andriykohut/dtek-fetcher/internal/fetch"
-	"github.com/andriykohut/dtek-fetcher/internal/parse"
-	"github.com/andriykohut/dtek-fetcher/internal/scheduler"
-	"github.com/andriykohut/dtek-fetcher/internal/store"
-	"github.com/andriykohut/dtek-fetcher/internal/ztoe"
+	"github.com/andriykohut/outages-fetcher/internal/fetch"
+	"github.com/andriykohut/outages-fetcher/internal/parse"
+	"github.com/andriykohut/outages-fetcher/internal/scheduler"
+	"github.com/andriykohut/outages-fetcher/internal/store"
+	"github.com/andriykohut/outages-fetcher/internal/ztoe"
 )
 
 const (
@@ -31,7 +31,7 @@ const (
 	defaultZhytomyrURL      = "https://www.ztoe.com.ua/unhooking-search.php"
 	defaultLightpandaURL    = "ws://lightpanda:9222"
 	defaultChromeURL        = "http://chrome:9222"
-	defaultUserAgent        = "dtek-fetcher/0.1"
+	defaultUserAgent        = "outages-fetcher/0.1"
 	httpShutdownGracePeriod = 5 * time.Second
 
 	// zhytomyrUserAgent does not follow USER_AGENT: Zhytomyroblenergo's site gives names that begin with "outages" a

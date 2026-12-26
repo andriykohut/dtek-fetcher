@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andriykohut/dtek-fetcher/internal/fetch"
-	"github.com/andriykohut/dtek-fetcher/internal/parse"
+	"github.com/andriykohut/outages-fetcher/internal/fetch"
+	"github.com/andriykohut/outages-fetcher/internal/parse"
 )
 
 const (

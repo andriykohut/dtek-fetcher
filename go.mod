@@ -1,4 +1,4 @@
-module github.com/andriykohut/dtek-fetcher
+module github.com/andriykohut/outages-fetcher
 
 go 1.26.0
 

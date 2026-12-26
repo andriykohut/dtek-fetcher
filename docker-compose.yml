@@ -1,7 +1,7 @@
 services:
-  dtek-fetcher:
+  outages-fetcher:
     build: .
-    image: dtek-fetcher:local
+    image: outages-fetcher:local
     restart: unless-stopped
     mem_limit: 64m
     memswap_limit: 64m
@@ -21,7 +21,7 @@ services:
       ZHYTOMYR_STRATEGIES: ${ZHYTOMYR_STRATEGIES:-off}
       LIGHTPANDA_CDP_URL: ${LIGHTPANDA_CDP_URL:-ws://lightpanda:9222}
       CHROME_CDP_URL: ${CHROME_CDP_URL:-http://chrome:9222}
-      USER_AGENT: ${USER_AGENT:-dtek-fetcher/0.1}
+      USER_AGENT: ${USER_AGENT:-outages-fetcher/0.1}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       - dtek-data:/data

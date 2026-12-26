@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/andriykohut/dtek-fetcher/internal/parse"
+	"github.com/andriykohut/outages-fetcher/internal/parse"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 	"golang.org/x/text/encoding/charmap"

@@ -1,7 +1,7 @@
 # A rule group for the Prometheus that scrapes outages-server. It fires when the server has had no fresh file for one of
 # the regions for more than 30 minutes.
 groups:
-  - name: dtek-fetcher
+  - name: outages-fetcher
     rules:
       - alert: DtekScheduleStale
         expr: (time() - outages_source_last_success_timestamp_seconds{source=~"dtek-oem|dtek-krem"}) > 1800
@@ -10,4 +10,4 @@ groups:
           severity: warning
         annotations:
           summary: "DTEK schedule source {{ $labels.source }} is stale"
-          description: "outages-server has not read a fresh file for {{ $labels.source }} in over 30 minutes. Check dtek-fetcher logs and /health."
+          description: "outages-server has not read a fresh file for {{ $labels.source }} in over 30 minutes. Check outages-fetcher logs and /health."

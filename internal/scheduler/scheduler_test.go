@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andriykohut/dtek-fetcher/internal/fetch"
-	"github.com/andriykohut/dtek-fetcher/internal/parse"
-	"github.com/andriykohut/dtek-fetcher/internal/store"
+	"github.com/andriykohut/outages-fetcher/internal/fetch"
+	"github.com/andriykohut/outages-fetcher/internal/parse"
+	"github.com/andriykohut/outages-fetcher/internal/store"
 )
 
 type stubFetcher struct {
