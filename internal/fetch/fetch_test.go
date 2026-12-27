@@ -3,6 +3,7 @@ package fetch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/andriykohut/outages-fetcher/internal/parse"
 	"github.com/coder/websocket"
 )
 
@@ -83,17 +85,19 @@ func TestHTTPFetcher_KeepsCookiesWithinOneFetchOnly(t *testing.T) {
 func TestHTTPFetcher_Unchanged(t *testing.T) {
 	const pageHTML = `<html><head><meta name="csrf-token" content="a&amp;b=="><meta name="ajaxUrl" content="/ua/ajax"></head></html>`
 	cases := []struct {
-		name    string
-		status  int
-		answer  string
-		want    bool
-		wantErr bool
+		name     string
+		status   int
+		answer   string
+		want     bool
+		wantErr  bool
+		botCheck bool
 	}{
 		{name: "same schedule", status: 200, answer: `{"result":false}`, want: true},
 		{name: "new schedule", status: 200, answer: `{"result":true,"fact":{"update":"26.12.2026 09:00"}}`},
 		{name: "false with an explanation", status: 200, answer: `{"result":false,"text":"error"}`},
 		{name: "expired session", status: 400, answer: `Bad Request (#400)`, wantErr: true},
-		{name: "check page", status: 200, answer: `<html><script src="/_Incapsula_Resource"></script></html>`, wantErr: true},
+		{name: "check page", status: 200, answer: `<html><script src="/_Incapsula_Resource"></script></html>`, wantErr: true, botCheck: true},
+		{name: "answer that is not JSON", status: 200, answer: `<html>error</html>`, wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,6 +130,9 @@ func TestHTTPFetcher_Unchanged(t *testing.T) {
 			got, err := f.Unchanged(context.Background(), pageURL, "26.12.2026 07:38")
 			if got != tc.want || (err != nil) != tc.wantErr {
 				t.Fatalf("Unchanged: got %v, %v; want %v, error %v", got, err, tc.want, tc.wantErr)
+			}
+			if errors.Is(err, parse.ErrBotCheck) != tc.botCheck {
+				t.Fatalf("Unchanged: got error %v, want the bot check %v", err, tc.botCheck)
 			}
 		})
 	}
