@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/andriykohut/outages-fetcher/internal/parse"
 )
 
 // DefaultMaxHTMLBytes bounds a page. DTEK's pages have about 1 MiB, and parsing takes many times the size of the page.
@@ -109,6 +111,9 @@ func (f *HTTPFetcher) Unchanged(ctx context.Context, pageURL, factUpdate string)
 	}
 	var answer map[string]json.RawMessage
 	if err := json.Unmarshal(body, &answer); err != nil {
+		if parse.IsBotCheck(string(body)) {
+			return false, parse.ErrBotCheck
+		}
 		return false, fmt.Errorf("decode check: %w", err)
 	}
 	// An answer with anything beside the bare false is not known to mean "no change".

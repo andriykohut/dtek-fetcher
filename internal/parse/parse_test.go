@@ -2,6 +2,7 @@ package parse
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -174,6 +175,44 @@ func TestParsePage_BracesInsideStringsInFact(t *testing.T) {
 	}
 	if !strings.Contains(string(res.JSON), `a } { \" } string`) {
 		t.Fatalf("fact string with braces was mangled: %s", string(res.JSON))
+	}
+}
+
+func TestParsePage_TellsTheBotCheckFromAChangedPage(t *testing.T) {
+	const checkScript = `<script src="/_Incapsula_Resource?SWJIYLWA=1"></script>`
+	cases := []struct {
+		name     string
+		html     string
+		botCheck bool
+	}{
+		{
+			name:     "script check",
+			html:     `<html><head><meta name="robots" content="noindex,nofollow">` + checkScript + `</head><body></body></html>`,
+			botCheck: true,
+		},
+		{
+			name: "refusal",
+			html: `<html style="height:100%"><head><meta name="ROBOTS" content="NOINDEX, NOFOLLOW">` + checkScript + `</head><body style="margin:0px;height:100%">` +
+				`<iframe id="main-iframe" src="/_Incapsula_Resource?CWUDNSAI=23&amp;incident_id=1-2&amp;edet=15&amp;mth=GET" frameborder="0" width="100%" height="100%">` +
+				`Request unsuccessful. Incapsula incident ID: 1-2</iframe></body></html>`,
+			botCheck: true,
+		},
+		{
+			name: "full page with the script of the check and without the schedule",
+			html: `<html><head>` + checkScript + `</head><body>` + strings.Repeat("<p>Графік</p>", 1000) + `</body></html>`,
+		},
+		{
+			name: "small page of another kind",
+			html: `<html><body>502 Bad Gateway</body></html>`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParsePage(tc.html, validReadAt)
+			if err == nil || errors.Is(err, ErrBotCheck) != tc.botCheck {
+				t.Fatalf("ParsePage: got error %v, want the bot check %v", err, tc.botCheck)
+			}
+		})
 	}
 }
 

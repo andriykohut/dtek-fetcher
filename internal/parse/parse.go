@@ -18,6 +18,11 @@ const (
 	factMarker     = "DisconSchedule.fact"
 	attentionClass = "m-attention__text"
 	updateLayout   = "02.01.2006 15:04"
+
+	botCheckMarker = "/_Incapsula_Resource"
+	// maxBotCheckBytes is far above the pages of the bot check, which have less than 1 KiB, and far below DTEK's, which
+	// have about 1 MiB. Imperva can put its script into the pages of a site too, so the marker alone proves nothing.
+	maxBotCheckBytes = 4 << 10
 )
 
 var (
@@ -51,6 +56,9 @@ func mustLoadKyiv() *time.Location {
 	return loc
 }
 
+// ErrBotCheck means that the site answered with the page of Imperva's bot check in place of its own.
+var ErrBotCheck = errors.New("refused by the bot check")
+
 // Result is the validated JSON document ready to write for outages-server.
 type Result struct {
 	JSON             []byte
@@ -82,6 +90,9 @@ func ParsePage(htmlDoc string, readAt time.Time) (Result, error) {
 
 	rawFact, err := extractFactObject(htmlDoc)
 	if err != nil {
+		if IsBotCheck(htmlDoc) {
+			return Result{}, ErrBotCheck
+		}
 		return Result{}, err
 	}
 
@@ -118,6 +129,11 @@ func ParsePage(htmlDoc string, readAt time.Time) (Result, error) {
 		FactUpdate:       factUpdate,
 		DayCount:         dayCount,
 	}, nil
+}
+
+// IsBotCheck reports whether page is one of Imperva's bot check: the script that tests a browser, or a refusal.
+func IsBotCheck(page string) bool {
+	return len(page) <= maxBotCheckBytes && strings.Contains(page, botCheckMarker)
 }
 
 // HasFactObject reports whether htmlDoc contains a complete DisconSchedule.fact = {...} object literal.
