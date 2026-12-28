@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -55,6 +56,9 @@ type CDPOptions struct {
 	PersistCookies bool
 	// Now returns the current time for cookie expiry checks. Defaults to time.Now.
 	Now func() time.Time
+	// Logger records cookie injection/capture warnings and debug counts (never cookie values).
+	// Defaults to discarding logs.
+	Logger *slog.Logger
 }
 
 type cdpCookie struct {
@@ -80,6 +84,7 @@ type CDPFetcher struct {
 	httpClient     *http.Client
 	persistCookies bool
 	now            func() time.Time
+	logger         *slog.Logger
 
 	mu           sync.Mutex
 	cookies      []cdpCookie
@@ -106,6 +111,10 @@ func NewCDP(name, endpoint string, opts CDPOptions) *CDPFetcher {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	return &CDPFetcher{
 		name:           name,
 		endpoint:       endpoint,
@@ -115,6 +124,7 @@ func NewCDP(name, endpoint string, opts CDPOptions) *CDPFetcher {
 		httpClient:     &http.Client{},
 		persistCookies: opts.PersistCookies,
 		now:            nowFn,
+		logger:         logger,
 	}
 }
 
@@ -127,12 +137,18 @@ func (f *CDPFetcher) CommitSession() {
 		return
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	var committed int
+	updated := f.pendingValid
 	if f.pendingValid {
 		f.cookies = filterUnexpired(f.pending, f.now())
+		committed = len(f.cookies)
 	}
 	f.pending = nil
 	f.pendingValid = false
+	f.mu.Unlock()
+	if updated {
+		f.logger.Debug("cdp session cookies committed", "strategy", f.name, "count", committed)
+	}
 }
 
 // ResetSession discards all stored and pending session cookies.
@@ -141,10 +157,12 @@ func (f *CDPFetcher) ResetSession() {
 		return
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	had := len(f.cookies)
 	f.cookies = nil
 	f.pending = nil
 	f.pendingValid = false
+	f.mu.Unlock()
+	f.logger.Debug("cdp session cookies reset", "strategy", f.name, "cleared", had)
 }
 
 func (f *CDPFetcher) Fetch(ctx context.Context, targetURL string) (string, error) {
@@ -245,7 +263,7 @@ func (f *CDPFetcher) Fetch(ctx context.Context, targetURL string) (string, error
 	}
 
 	if len(snapshot) > 0 {
-		if err := injectCookies(ctx, client, sessionID, snapshot); err != nil {
+		if err := f.injectCookies(ctx, client, sessionID, targetURL, snapshot); err != nil {
 			return "", fmt.Errorf("cdp setCookies: %w", err)
 		}
 	}
@@ -259,7 +277,7 @@ func (f *CDPFetcher) Fetch(ctx context.Context, targetURL string) (string, error
 		return "", err
 	}
 	if f.persistCookies {
-		if captured, ok := captureCookies(ctx, client, sessionID, browserContextID, targetURL); ok {
+		if captured, ok := f.captureCookies(ctx, client, sessionID, browserContextID, targetURL); ok {
 			f.mu.Lock()
 			f.pending = captured
 			f.pendingValid = true
@@ -286,14 +304,23 @@ func filterUnexpired(cookies []cdpCookie, now time.Time) []cdpCookie {
 	return out
 }
 
-func toCookieParam(c cdpCookie) map[string]any {
+func toCookieParam(c cdpCookie, targetURL string, parsedTarget *url.URL) map[string]any {
 	param := map[string]any{
 		"name":     c.Name,
 		"value":    c.Value,
 		"httpOnly": c.HTTPOnly,
 		"secure":   c.Secure,
 	}
-	if c.Domain != "" {
+	if c.Domain == "" {
+		if targetURL != "" {
+			param["url"] = targetURL
+		}
+	} else if !strings.HasPrefix(c.Domain, ".") && parsedTarget != nil &&
+		parsedTarget.Scheme != "" && parsedTarget.Host != "" &&
+		strings.EqualFold(c.Domain, parsedTarget.Hostname()) {
+		// Preserve host-only scoping instead of widening into a domain cookie.
+		param["url"] = parsedTarget.Scheme + "://" + parsedTarget.Host
+	} else {
 		param["domain"] = c.Domain
 	}
 	if c.Path != "" {
@@ -313,40 +340,65 @@ func toCookieParam(c cdpCookie) map[string]any {
 	return param
 }
 
-func injectCookies(ctx context.Context, client *cdpClient, sessionID string, cookies []cdpCookie) error {
+func (f *CDPFetcher) injectCookies(ctx context.Context, client *cdpClient, sessionID, targetURL string, cookies []cdpCookie) error {
+	parsedTarget, _ := url.Parse(targetURL)
 	params := make([]map[string]any, len(cookies))
 	for i, c := range cookies {
-		params[i] = toCookieParam(c)
+		params[i] = toCookieParam(c, targetURL, parsedTarget)
 	}
+	f.logger.Debug("cdp injecting session cookies", "strategy", f.name, "count", len(params))
 	if _, err := client.call(ctx, sessionID, "Network.setCookies", map[string]any{"cookies": params}); err == nil {
 		return nil
 	} else if !isCDPMethodError(err) {
 		return err
+	} else {
+		f.logger.Warn("cdp Network.setCookies failed, falling back to Network.setCookie",
+			"strategy", f.name, "count", len(params), "err", err)
 	}
 
-	for _, p := range params {
-		if _, err := client.call(ctx, sessionID, "Network.setCookie", p); err != nil && !isCDPMethodError(err) {
-			return err
+	for i, p := range params {
+		raw, err := client.call(ctx, sessionID, "Network.setCookie", p)
+		if err != nil {
+			if !isCDPMethodError(err) {
+				return err
+			}
+			f.logger.Warn("cdp Network.setCookie rejected",
+				"strategy", f.name, "cookie", cookies[i].Name, "err", err)
+			continue
+		}
+		var res struct {
+			Success *bool `json:"success"`
+		}
+		if err := json.Unmarshal(raw, &res); err == nil && res.Success != nil && !*res.Success {
+			f.logger.Warn("cdp Network.setCookie returned success=false",
+				"strategy", f.name, "cookie", cookies[i].Name)
 		}
 	}
 	return nil
 }
 
-func captureCookies(ctx context.Context, client *cdpClient, sessionID, browserContextID, targetURL string) ([]cdpCookie, bool) {
+func (f *CDPFetcher) captureCookies(ctx context.Context, client *cdpClient, sessionID, browserContextID, targetURL string) ([]cdpCookie, bool) {
 	params := map[string]any{}
 	if browserContextID == "" {
 		params["urls"] = []string{targetURL}
 	}
 	raw, err := client.call(ctx, sessionID, "Network.getCookies", params)
 	if err != nil {
+		f.logger.Warn("cdp Network.getCookies failed", "strategy", f.name, "err", err)
 		return nil, false
 	}
 	var res struct {
 		Cookies []cdpCookie `json:"cookies"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
+		f.logger.Warn("cdp Network.getCookies decode failed", "strategy", f.name, "err", err)
 		return nil, false
 	}
+	if res.Cookies == nil {
+		f.logger.Warn("cdp Network.getCookies missing cookies array", "strategy", f.name)
+		return nil, false
+	}
+	f.logger.Debug("cdp captured session cookies", "strategy", f.name, "count", len(res.Cookies))
 	return res.Cookies, true
 }
 

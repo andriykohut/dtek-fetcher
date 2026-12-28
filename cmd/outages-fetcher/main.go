@@ -45,6 +45,7 @@ type config struct {
 	PollInterval time.Duration
 	FetchTimeout time.Duration
 	LogLevel     slog.Level
+	Logger       *slog.Logger
 	Regions      []scheduler.RegionConfig
 }
 
@@ -84,15 +85,18 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 
 	lightpandaURL := strOr("LIGHTPANDA_CDP_URL", defaultLightpandaURL)
 	registry := map[string]fetch.Fetcher{
 		"http": fetch.NewHTTP(strOr("USER_AGENT", defaultUserAgent), fetch.DefaultMaxHTMLBytes),
 		"lightpanda": fetch.NewCDP("lightpanda", lightpandaURL, fetch.CDPOptions{
 			SettleTimeout: cdpSettle,
+			Logger:        logger,
 		}),
 		"chrome": fetch.NewCDP("chrome", strOr("CHROME_CDP_URL", defaultChromeURL), fetch.CDPOptions{
 			SettleTimeout: cdpSettle,
+			Logger:        logger,
 		}),
 	}
 
@@ -161,6 +165,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 				f = fetch.NewCDP("lightpanda", lightpandaURL, fetch.CDPOptions{
 					SettleTimeout:  cdpSettle,
 					PersistCookies: true,
+					Logger:         logger,
 				})
 			}
 			fetchers = append(fetchers, f)
@@ -184,6 +189,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		PollInterval: pollInterval,
 		FetchTimeout: fetchTimeout,
 		LogLevel:     level,
+		Logger:       logger,
 		Regions:      regions,
 	}, nil
 }
@@ -223,7 +229,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logger := cfg.Logger
 
 	st, err := store.New(cfg.DataDir, []string{"odesa.json", "kyiv-region.json", "zhytomyr.json"})
 	if err != nil {
