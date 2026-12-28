@@ -50,17 +50,41 @@ type CDPOptions struct {
 	SettleTimeout time.Duration
 	// PollInterval controls how often the DOM is sampled while waiting for DisconSchedule.fact.
 	PollInterval time.Duration
+	// PersistCookies keeps cookies captured from a successful Fetch in memory and injects unexpired
+	// ones into each subsequent BrowserContext until ResetSession is called.
+	PersistCookies bool
+	// Now returns the current time for cookie expiry checks. Defaults to time.Now.
+	Now func() time.Time
+}
+
+type cdpCookie struct {
+	Name     string  `json:"name"`
+	Value    string  `json:"value"`
+	Domain   string  `json:"domain"`
+	Path     string  `json:"path"`
+	Expires  float64 `json:"expires"`
+	HTTPOnly bool    `json:"httpOnly"`
+	Secure   bool    `json:"secure"`
+	Session  bool    `json:"session"`
+	SameSite string  `json:"sameSite"`
 }
 
 // CDPFetcher loads pages through any Chrome DevTools Protocol server
 // (such as Lightpanda or remote headless Chrome) using minimal raw CDP commands.
 type CDPFetcher struct {
-	name          string
-	endpoint      string
-	resolveIP     func(ctx context.Context, host string) (net.IP, error)
-	settleTimeout time.Duration
-	pollInterval  time.Duration
-	httpClient    *http.Client
+	name           string
+	endpoint       string
+	resolveIP      func(ctx context.Context, host string) (net.IP, error)
+	settleTimeout  time.Duration
+	pollInterval   time.Duration
+	httpClient     *http.Client
+	persistCookies bool
+	now            func() time.Time
+
+	mu           sync.Mutex
+	cookies      []cdpCookie
+	pending      []cdpCookie
+	pendingValid bool
 }
 
 // NewCDP creates a raw CDP fetcher targeting an http(s):// (with /json/version
@@ -78,19 +102,61 @@ func NewCDP(name, endpoint string, opts CDPOptions) *CDPFetcher {
 	if poll <= 0 {
 		poll = defaultCDPPollInterval
 	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &CDPFetcher{
-		name:          name,
-		endpoint:      endpoint,
-		resolveIP:     resolve,
-		settleTimeout: settle,
-		pollInterval:  poll,
-		httpClient:    &http.Client{},
+		name:           name,
+		endpoint:       endpoint,
+		resolveIP:      resolve,
+		settleTimeout:  settle,
+		pollInterval:   poll,
+		httpClient:     &http.Client{},
+		persistCookies: opts.PersistCookies,
+		now:            nowFn,
 	}
 }
 
 func (f *CDPFetcher) Name() string { return f.name }
 
+// CommitSession promotes cookies captured during the last Fetch into the stored session.
+// It is a no-op when PersistCookies is false or when cookie capture did not succeed.
+func (f *CDPFetcher) CommitSession() {
+	if !f.persistCookies {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pendingValid {
+		f.cookies = filterUnexpired(f.pending, f.now())
+	}
+	f.pending = nil
+	f.pendingValid = false
+}
+
+// ResetSession discards all stored and pending session cookies.
+func (f *CDPFetcher) ResetSession() {
+	if !f.persistCookies {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cookies = nil
+	f.pending = nil
+	f.pendingValid = false
+}
+
 func (f *CDPFetcher) Fetch(ctx context.Context, targetURL string) (string, error) {
+	var snapshot []cdpCookie
+	if f.persistCookies {
+		f.mu.Lock()
+		f.pending = nil
+		f.pendingValid = false
+		snapshot = filterUnexpired(f.cookies, f.now())
+		f.mu.Unlock()
+	}
+
 	wsURL, err := f.resolveWSURL(ctx)
 	if err != nil {
 		return "", err
@@ -178,11 +244,110 @@ func (f *CDPFetcher) Fetch(ctx context.Context, targetURL string) (string, error
 		return "", fmt.Errorf("cdp Network.setBlockedURLs: %w", err)
 	}
 
+	if len(snapshot) > 0 {
+		if err := injectCookies(ctx, client, sessionID, snapshot); err != nil {
+			return "", fmt.Errorf("cdp setCookies: %w", err)
+		}
+	}
+
 	if _, err := client.call(ctx, sessionID, "Page.navigate", map[string]any{"url": targetURL}); err != nil {
 		return "", fmt.Errorf("cdp Page.navigate: %w", err)
 	}
 
-	return f.readHTML(ctx, client, sessionID)
+	htmlDoc, err := f.readHTML(ctx, client, sessionID)
+	if err != nil {
+		return "", err
+	}
+	if f.persistCookies {
+		if captured, ok := captureCookies(ctx, client, sessionID, browserContextID, targetURL); ok {
+			f.mu.Lock()
+			f.pending = captured
+			f.pendingValid = true
+			f.mu.Unlock()
+		}
+	}
+	return htmlDoc, nil
+}
+
+func filterUnexpired(cookies []cdpCookie, now time.Time) []cdpCookie {
+	if len(cookies) == 0 {
+		return nil
+	}
+	nowUnix := float64(now.Unix())
+	out := make([]cdpCookie, 0, len(cookies))
+	for _, c := range cookies {
+		if c.Session || c.Expires <= 0 || c.Expires > nowUnix {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func toCookieParam(c cdpCookie) map[string]any {
+	param := map[string]any{
+		"name":     c.Name,
+		"value":    c.Value,
+		"httpOnly": c.HTTPOnly,
+		"secure":   c.Secure,
+	}
+	if c.Domain != "" {
+		param["domain"] = c.Domain
+	}
+	if c.Path != "" {
+		param["path"] = c.Path
+	}
+	if !c.Session && c.Expires > 0 {
+		param["expires"] = c.Expires
+	}
+	switch strings.ToLower(strings.TrimSpace(c.SameSite)) {
+	case "strict":
+		param["sameSite"] = "Strict"
+	case "lax":
+		param["sameSite"] = "Lax"
+	case "none", "no_restriction":
+		param["sameSite"] = "None"
+	}
+	return param
+}
+
+func injectCookies(ctx context.Context, client *cdpClient, sessionID string, cookies []cdpCookie) error {
+	params := make([]map[string]any, len(cookies))
+	for i, c := range cookies {
+		params[i] = toCookieParam(c)
+	}
+	if _, err := client.call(ctx, sessionID, "Network.setCookies", map[string]any{"cookies": params}); err == nil {
+		return nil
+	} else if !isCDPMethodError(err) {
+		return err
+	}
+
+	for _, p := range params {
+		if _, err := client.call(ctx, sessionID, "Network.setCookie", p); err != nil && !isCDPMethodError(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func captureCookies(ctx context.Context, client *cdpClient, sessionID, browserContextID, targetURL string) ([]cdpCookie, bool) {
+	params := map[string]any{}
+	if browserContextID == "" {
+		params["urls"] = []string{targetURL}
+	}
+	raw, err := client.call(ctx, sessionID, "Network.getCookies", params)
+	if err != nil {
+		return nil, false
+	}
+	var res struct {
+		Cookies []cdpCookie `json:"cookies"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, false
+	}
+	return res.Cookies, true
 }
 
 func (f *CDPFetcher) readHTML(ctx context.Context, client *cdpClient, sessionID string) (string, error) {

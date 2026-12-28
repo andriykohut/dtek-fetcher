@@ -177,6 +177,14 @@ type mockCDPState struct {
 	disposedContext    bool
 	calledBrowserClose bool
 	disposeOnDetach    bool
+
+	cookiesToReturn   []map[string]any
+	rejectSetCookies  bool
+	rejectSetCookie   bool
+	rejectGetCookies  bool
+	setCookiesCalls   [][]map[string]any
+	setCookieCalls    []map[string]any
+	getCookiesCalls   []json.RawMessage
 }
 
 func startMockCDPServer(t *testing.T, st *mockCDPState) *httptest.Server {
@@ -259,6 +267,46 @@ func startMockCDPServer(t *testing.T, st *mockCDPState) *httptest.Server {
 					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "error": map[string]any{"code": -32601, "message": "not found"}})
 				} else {
 					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "result": map[string]any{}})
+				}
+			case "Network.setCookies":
+				var params struct {
+					Cookies []map[string]any `json:"cookies"`
+				}
+				_ = json.Unmarshal(req.Params, &params)
+				st.mu.Lock()
+				st.setCookiesCalls = append(st.setCookiesCalls, params.Cookies)
+				reject := st.rejectSetCookies
+				st.mu.Unlock()
+				if reject {
+					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "error": map[string]any{"code": -32601, "message": "not found"}})
+				} else {
+					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "result": map[string]any{}})
+				}
+			case "Network.setCookie":
+				var params map[string]any
+				_ = json.Unmarshal(req.Params, &params)
+				st.mu.Lock()
+				st.setCookieCalls = append(st.setCookieCalls, params)
+				reject := st.rejectSetCookie
+				st.mu.Unlock()
+				if reject {
+					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "error": map[string]any{"code": -32601, "message": "not found"}})
+				} else {
+					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "result": map[string]any{"success": true}})
+				}
+			case "Network.getCookies":
+				st.mu.Lock()
+				st.getCookiesCalls = append(st.getCookiesCalls, req.Params)
+				reject := st.rejectGetCookies
+				cookies := st.cookiesToReturn
+				st.mu.Unlock()
+				if reject {
+					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "error": map[string]any{"code": -32601, "message": "not found"}})
+				} else {
+					if cookies == nil {
+						cookies = []map[string]any{}
+					}
+					writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "result": map[string]any{"cookies": cookies}})
 				}
 			case "Page.navigate":
 				writeJSON(map[string]any{"id": req.ID, "sessionId": req.SessionID, "result": map[string]any{"frameId": "f-1"}})
@@ -597,5 +645,269 @@ func TestCDPFetcher_WaitsUntilDocumentReadyStateLeavesLoading(t *testing.T) {
 	}
 	if !strings.Contains(got, "Введені екстрені відключення.") {
 		t.Fatalf("lost late emergency banner while document was still loading; got %q", got)
+	}
+}
+
+func TestCDPFetcher_StatelessByDefaultDoesNotTouchCookies(t *testing.T) {
+	st := &mockCDPState{
+		html: `<html><script>DisconSchedule.fact = {};</script></html>`,
+		cookiesToReturn: []map[string]any{
+			{"name": "incap_ses", "value": "v1", "domain": ".dtek-krem.com.ua", "path": "/", "session": true, "expires": -1},
+		},
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("lightpanda", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{SettleTimeout: 50 * time.Millisecond})
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 1: %v", err)
+	}
+	f.CommitSession()
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 2: %v", err)
+	}
+	f.ResetSession()
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.getCookiesCalls) != 0 || len(st.setCookiesCalls) != 0 || len(st.setCookieCalls) != 0 {
+		t.Fatalf("stateless fetcher touched cookies: get=%d setCookies=%d setCookie=%d",
+			len(st.getCookiesCalls), len(st.setCookiesCalls), len(st.setCookieCalls))
+	}
+}
+
+func TestCDPFetcher_PersistsCookiesOnlyAfterCommitAndResets(t *testing.T) {
+	now := time.Date(2026, 12, 28, 22, 0, 0, 0, time.UTC)
+	st := &mockCDPState{
+		html: `<html><script>DisconSchedule.fact = {};</script></html>`,
+		cookiesToReturn: []map[string]any{
+			{"name": "incap_ses", "value": "s1", "domain": ".dtek-krem.com.ua", "path": "/", "session": true, "expires": -1},
+			{"name": "visid", "value": "v1", "domain": ".dtek-krem.com.ua", "path": "/", "expires": float64(now.Add(time.Hour).Unix())},
+			{"name": "expired", "value": "old", "domain": ".dtek-krem.com.ua", "path": "/", "expires": float64(now.Add(-time.Second).Unix())},
+		},
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("lightpanda", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+		SettleTimeout:  50 * time.Millisecond,
+		PersistCookies: true,
+		Now:            func() time.Time { return now },
+	})
+
+	// Fetch 1 captures cookies into pending, but CommitSession is NOT called.
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 1: %v", err)
+	}
+
+	// Fetch 2 before CommitSession must inject zero cookies; then returns incap_ses_2 and commits.
+	st.mu.Lock()
+	st.cookiesToReturn = []map[string]any{
+		{"name": "incap_ses_2", "value": "s2", "domain": ".dtek-krem.com.ua", "path": "/", "session": true, "expires": -1, "httpOnly": true, "secure": true},
+	}
+	st.mu.Unlock()
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 2: %v", err)
+	}
+	st.mu.Lock()
+	if len(st.setCookiesCalls) != 0 {
+		st.mu.Unlock()
+		t.Fatalf("uncommitted cookies were injected on Fetch 2: %v", st.setCookiesCalls)
+	}
+	st.methods = nil
+	st.mu.Unlock()
+
+	f.CommitSession()
+
+	// Fetch 3 must inject incap_ses_2 BEFORE Page.navigate.
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 3: %v", err)
+	}
+	st.mu.Lock()
+	if len(st.setCookiesCalls) != 1 || len(st.setCookiesCalls[0]) != 1 || st.setCookiesCalls[0][0]["name"] != "incap_ses_2" {
+		st.mu.Unlock()
+		t.Fatalf("expected incap_ses_2 injected on Fetch 3, got %v", st.setCookiesCalls)
+	}
+	setIdx := slices.Index(st.methods, "Network.setCookies")
+	navIdx := slices.Index(st.methods, "Page.navigate")
+	if setIdx < 0 || setIdx > navIdx {
+		st.mu.Unlock()
+		t.Fatalf("expected Network.setCookies before Page.navigate, got %v", st.methods)
+	}
+	st.mu.Unlock()
+
+	// ResetSession clears stored cookies; Fetch 4 injects nothing.
+	f.ResetSession()
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 4: %v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.setCookiesCalls) != 1 {
+		t.Fatalf("expected no cookie injection after ResetSession, got %d total calls", len(st.setCookiesCalls))
+	}
+}
+
+func TestCDPFetcher_PrunesExpiredCookiesAndNormalizesSameSite(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 22, 0, 0, 0, time.UTC)
+	now := t0
+	st := &mockCDPState{
+		html: `<html><script>DisconSchedule.fact = {};</script></html>`,
+		cookiesToReturn: []map[string]any{
+			{"name": "ten_min", "value": "a", "domain": ".dtek-krem.com.ua", "path": "/", "expires": float64(t0.Add(10 * time.Minute).Unix()), "sameSite": "no_restriction", "secure": true},
+			{"name": "already_expired", "value": "b", "domain": ".dtek-krem.com.ua", "path": "/", "expires": float64(t0.Add(-time.Second).Unix()), "sameSite": "lax"},
+			{"name": "sess_cookie", "value": "c", "domain": ".dtek-krem.com.ua", "path": "/", "session": true, "expires": -1, "sameSite": "strict"},
+			{"name": "weird_ss", "value": "d", "domain": ".dtek-krem.com.ua", "path": "/", "expires": float64(t0.Add(time.Hour).Unix()), "sameSite": "weird"},
+		},
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+
+	f := NewCDP("lightpanda", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+		SettleTimeout:  50 * time.Millisecond,
+		PersistCookies: true,
+		Now:            func() time.Time { return now },
+	})
+
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 1: %v", err)
+	}
+	f.CommitSession()
+
+	// Fetch 2 at t0+5m: 3 cookies injected, with normalized sameSite and omitted expires for session cookie.
+	now = t0.Add(5 * time.Minute)
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 2: %v", err)
+	}
+	st.mu.Lock()
+	if len(st.setCookiesCalls) != 1 || len(st.setCookiesCalls[0]) != 3 {
+		st.mu.Unlock()
+		t.Fatalf("Fetch 2: expected 3 cookies injected, got %v", st.setCookiesCalls)
+	}
+	byName := map[string]map[string]any{}
+	for _, c := range st.setCookiesCalls[0] {
+		byName[c["name"].(string)] = c
+	}
+	st.mu.Unlock()
+
+	if byName["ten_min"]["sameSite"] != "None" {
+		t.Fatalf("ten_min sameSite = %v, want None", byName["ten_min"]["sameSite"])
+	}
+	if byName["sess_cookie"]["sameSite"] != "Strict" {
+		t.Fatalf("sess_cookie sameSite = %v, want Strict", byName["sess_cookie"]["sameSite"])
+	}
+	if _, hasExpires := byName["sess_cookie"]["expires"]; hasExpires {
+		t.Fatalf("session cookie should omit expires, got %v", byName["sess_cookie"])
+	}
+	if _, hasSS := byName["weird_ss"]["sameSite"]; hasSS {
+		t.Fatalf("unknown sameSite should be omitted, got %v", byName["weird_ss"])
+	}
+
+	// Fetch 3 at exact expiry boundary t0+10m: ten_min must be pruned.
+	now = t0.Add(10 * time.Minute)
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 3: %v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.setCookiesCalls) != 2 || len(st.setCookiesCalls[1]) != 2 {
+		t.Fatalf("Fetch 3: expected 2 cookies at t0+10m, got %v", st.setCookiesCalls)
+	}
+	for _, c := range st.setCookiesCalls[1] {
+		if c["name"] == "ten_min" {
+			t.Fatalf("ten_min should have been pruned at exact expiry boundary")
+		}
+	}
+}
+
+func TestCDPFetcher_FallsBackToSetCookieAndDegradesOnMethodErrors(t *testing.T) {
+	t.Run("falls back to Network.setCookie", func(t *testing.T) {
+		st := &mockCDPState{
+			html:             `<html><script>DisconSchedule.fact = {};</script></html>`,
+			rejectSetCookies: true,
+			cookiesToReturn: []map[string]any{
+				{"name": "c1", "value": "v1", "domain": ".dtek-krem.com.ua", "path": "/", "session": true},
+				{"name": "c2", "value": "v2", "domain": ".dtek-krem.com.ua", "path": "/", "session": true},
+			},
+		}
+		srv := startMockCDPServer(t, st)
+		u, _ := url.Parse(srv.URL)
+		f := NewCDP("lightpanda", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+			SettleTimeout:  50 * time.Millisecond,
+			PersistCookies: true,
+		})
+
+		if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+			t.Fatalf("Fetch 1: %v", err)
+		}
+		f.CommitSession()
+		if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+			t.Fatalf("Fetch 2: %v", err)
+		}
+
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if len(st.setCookieCalls) != 2 {
+			t.Fatalf("expected 2 Network.setCookie fallback calls, got %d", len(st.setCookieCalls))
+		}
+	})
+
+	t.Run("degrades gracefully when all cookie methods fail", func(t *testing.T) {
+		st := &mockCDPState{
+			html:             `<html><script>DisconSchedule.fact = {};</script></html>`,
+			rejectSetCookies: true,
+			rejectSetCookie:  true,
+			rejectGetCookies: true,
+		}
+		srv := startMockCDPServer(t, st)
+		u, _ := url.Parse(srv.URL)
+		f := NewCDP("lightpanda", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+			SettleTimeout:  50 * time.Millisecond,
+			PersistCookies: true,
+		})
+
+		got, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns")
+		if err != nil || got != st.html {
+			t.Fatalf("Fetch: got %q, %v", got, err)
+		}
+	})
+}
+
+func TestCDPFetcher_FailedGetCookiesPreservesPreviousCommittedCookies(t *testing.T) {
+	st := &mockCDPState{
+		html: `<html><script>DisconSchedule.fact = {};</script></html>`,
+		cookiesToReturn: []map[string]any{
+			{"name": "c1", "value": "v1", "domain": ".dtek-krem.com.ua", "path": "/", "session": true},
+		},
+	}
+	srv := startMockCDPServer(t, st)
+	u, _ := url.Parse(srv.URL)
+	f := NewCDP("lightpanda", fmt.Sprintf("ws://127.0.0.1:%s", u.Port()), CDPOptions{
+		SettleTimeout:  50 * time.Millisecond,
+		PersistCookies: true,
+	})
+
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 1: %v", err)
+	}
+	f.CommitSession()
+
+	// Fetch 2: Network.getCookies fails with a CDP method error; CommitSession must keep c1.
+	st.mu.Lock()
+	st.rejectGetCookies = true
+	st.mu.Unlock()
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 2: %v", err)
+	}
+	f.CommitSession()
+
+	// Fetch 3 must still inject c1.
+	if _, err := f.Fetch(context.Background(), "https://www.dtek-krem.com.ua/ua/shutdowns"); err != nil {
+		t.Fatalf("Fetch 3: %v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.setCookiesCalls) != 2 || len(st.setCookiesCalls[1]) != 1 || st.setCookiesCalls[1][0]["name"] != "c1" {
+		t.Fatalf("expected c1 preserved on Fetch 3, got %v", st.setCookiesCalls)
 	}
 }
