@@ -85,9 +85,10 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 
+	lightpandaURL := strOr("LIGHTPANDA_CDP_URL", defaultLightpandaURL)
 	registry := map[string]fetch.Fetcher{
 		"http": fetch.NewHTTP(strOr("USER_AGENT", defaultUserAgent), fetch.DefaultMaxHTMLBytes),
-		"lightpanda": fetch.NewCDP("lightpanda", strOr("LIGHTPANDA_CDP_URL", defaultLightpandaURL), fetch.CDPOptions{
+		"lightpanda": fetch.NewCDP("lightpanda", lightpandaURL, fetch.CDPOptions{
 			SettleTimeout: cdpSettle,
 		}),
 		"chrome": fetch.NewCDP("chrome", strOr("CHROME_CDP_URL", defaultChromeURL), fetch.CDPOptions{
@@ -155,6 +156,12 @@ func loadConfig(getenv func(string) string) (config, error) {
 			}
 			if sp.confirm != nil && name == sp.confirm.Name() {
 				return config{}, fmt.Errorf("strategy %q in %s is the one that confirms the others", name, sp.stratKey)
+			}
+			if sp.name == "kyiv-region" && name == "lightpanda" {
+				f = fetch.NewCDP("lightpanda", lightpandaURL, fetch.CDPOptions{
+					SettleTimeout:  cdpSettle,
+					PersistCookies: true,
+				})
 			}
 			fetchers = append(fetchers, f)
 		}
