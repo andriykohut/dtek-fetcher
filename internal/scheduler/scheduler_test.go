@@ -714,3 +714,102 @@ func TestScheduler_ConfirmsAgainAfterAnError(t *testing.T) {
 		t.Fatalf("%d second reads", r.secondReads)
 	}
 }
+
+type sessionStubFetcher struct {
+	stubFetcher
+	commits int
+	resets  int
+}
+
+func (s *sessionStubFetcher) CommitSession() { s.commits++ }
+func (s *sessionStubFetcher) ResetSession()  { s.resets++ }
+
+func TestScheduler_SessionCommitAndReset(t *testing.T) {
+	now := time.Date(2026, 12, 28, 22, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		html        string
+		fetchErr    error
+		confirm     fetch.Fetcher
+		parse       func(string, time.Time) (parse.Result, error)
+		wantErr     bool
+		wantCommits int
+		wantResets  int
+	}{
+		{
+			name:        "valid page commits session",
+			html:        validHTMLFor(now),
+			wantCommits: 1,
+		},
+		{
+			name:       "bot check resets session",
+			html:       `<html><script src="/_Incapsula_Resource"></script></html>`,
+			wantErr:    true,
+			wantResets: 1,
+		},
+		{
+			name:       "unparseable page resets session",
+			html:       `<html><body>not a schedule</body></html>`,
+			wantErr:    true,
+			wantResets: 1,
+		},
+		{
+			name:     "transport error neither commits nor resets",
+			fetchErr: errors.New("timeout"),
+			wantErr:  true,
+		},
+		{
+			name: "failed confirmation does not commit",
+			html: "A",
+			parse: func(page string, _ time.Time) (parse.Result, error) {
+				return parse.Result{JSON: []byte(`{}`), Content: page}, nil
+			},
+			confirm: &stubFetcher{
+				name: "http",
+				fn:   func(context.Context, string) (string, error) { return "B", nil },
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := store.New(t.TempDir(), []string{"kyiv-region.json"})
+			if err != nil {
+				t.Fatalf("store.New: %v", err)
+			}
+			f := &sessionStubFetcher{
+				stubFetcher: stubFetcher{
+					name: "lightpanda",
+					fn: func(context.Context, string) (string, error) {
+						return tc.html, tc.fetchErr
+					},
+				},
+			}
+			sched := New(Options{
+				Store:        st,
+				FetchTimeout: 5 * time.Second,
+				Now:          func() time.Time { return now },
+				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Regions: []RegionConfig{{
+					Name:     "kyiv-region",
+					File:     "kyiv-region.json",
+					URL:      "https://example.test/kyiv",
+					Fetchers: []fetch.Fetcher{f},
+					Parse:    tc.parse,
+					Confirm:  tc.confirm,
+				}},
+			})
+
+			err = sched.RunOnce(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("RunOnce err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if f.commits != tc.wantCommits || f.resets != tc.wantResets {
+				t.Fatalf("commits=%d resets=%d, want commits=%d resets=%d",
+					f.commits, f.resets, tc.wantCommits, tc.wantResets)
+			}
+		})
+	}
+}

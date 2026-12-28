@@ -27,6 +27,12 @@ type updateChecker interface {
 	Unchanged(ctx context.Context, targetURL, factUpdate string) (bool, error)
 }
 
+// sessionManager is an optional hook on a fetch.Fetcher that preserves session cookies across polls.
+type sessionManager interface {
+	CommitSession()
+	ResetSession()
+}
+
 // pageRead describes the page that a region's file comes from. The zero value stands for none.
 type pageRead struct {
 	at         time.Time
@@ -301,8 +307,12 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig, last pag
 			continue
 		}
 
+		sm, _ := fetcher.(sessionManager)
 		res, parseErr := parsePage(htmlDoc, s.now())
 		if parseErr != nil {
+			if sm != nil {
+				sm.ResetSession()
+			}
 			attemptErrs = append(attemptErrs, fmt.Sprintf("%s parse: %v", fetcher.Name(), parseErr))
 			s.logger.Warn("strategy returned unusable page",
 				"region", region.Name,
@@ -324,6 +334,10 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig, last pag
 			if err := confirm(regionCtx, region, parsePage, fetcher.Name(), res.Content, s.now()); err != nil {
 				return pageRead{}, err
 			}
+		}
+
+		if sm != nil {
+			sm.CommitSession()
 		}
 
 		if err := s.store.WriteAtomic(region.File, res.JSON); err != nil {
