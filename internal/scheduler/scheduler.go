@@ -292,12 +292,16 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig, last pag
 			}
 		}
 
+		sm, _ := fetcher.(sessionManager)
 		startedAt := s.now()
 		htmlDoc, fetchErr := fetcher.Fetch(attemptCtx, region.URL)
 		if attemptCancel != nil {
 			attemptCancel()
 		}
 		if fetchErr != nil {
+			if sm != nil {
+				sm.ResetSession()
+			}
 			attemptErrs = append(attemptErrs, fmt.Sprintf("%s fetch: %v", fetcher.Name(), fetchErr))
 			s.logger.Warn("strategy fetch failed",
 				"region", region.Name,
@@ -307,7 +311,6 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig, last pag
 			continue
 		}
 
-		sm, _ := fetcher.(sessionManager)
 		res, parseErr := parsePage(htmlDoc, s.now())
 		if parseErr != nil {
 			if sm != nil {

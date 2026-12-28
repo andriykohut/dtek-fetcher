@@ -755,9 +755,10 @@ func TestScheduler_SessionCommitAndReset(t *testing.T) {
 			wantResets: 1,
 		},
 		{
-			name:     "transport error neither commits nor resets",
-			fetchErr: errors.New("timeout"),
-			wantErr:  true,
+			name:       "fetch error resets session",
+			fetchErr:   errors.New("timeout"),
+			wantErr:    true,
+			wantResets: 1,
 		},
 		{
 			name: "failed confirmation does not commit",

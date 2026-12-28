@@ -347,32 +347,12 @@ func (f *CDPFetcher) injectCookies(ctx context.Context, client *cdpClient, sessi
 		params[i] = toCookieParam(c, targetURL, parsedTarget)
 	}
 	f.logger.Debug("cdp injecting session cookies", "strategy", f.name, "count", len(params))
-	if _, err := client.call(ctx, sessionID, "Network.setCookies", map[string]any{"cookies": params}); err == nil {
-		return nil
-	} else if !isCDPMethodError(err) {
-		return err
-	} else {
-		f.logger.Warn("cdp Network.setCookies failed, falling back to Network.setCookie",
+	if _, err := client.call(ctx, sessionID, "Network.setCookies", map[string]any{"cookies": params}); err != nil {
+		if !isCDPMethodError(err) {
+			return err
+		}
+		f.logger.Warn("cdp Network.setCookies rejected",
 			"strategy", f.name, "count", len(params), "err", err)
-	}
-
-	for i, p := range params {
-		raw, err := client.call(ctx, sessionID, "Network.setCookie", p)
-		if err != nil {
-			if !isCDPMethodError(err) {
-				return err
-			}
-			f.logger.Warn("cdp Network.setCookie rejected",
-				"strategy", f.name, "cookie", cookies[i].Name, "err", err)
-			continue
-		}
-		var res struct {
-			Success *bool `json:"success"`
-		}
-		if err := json.Unmarshal(raw, &res); err == nil && res.Success != nil && !*res.Success {
-			f.logger.Warn("cdp Network.setCookie returned success=false",
-				"strategy", f.name, "cookie", cookies[i].Name)
-		}
 	}
 	return nil
 }
