@@ -18,6 +18,7 @@ This is an independent project. It is not affiliated with or endorsed by DTEK or
 - From DTEK's pages it takes the schedule (`DisconSchedule.fact`) and the text of the banner and checks them strictly. The format is described in [`DtekFileParser`](https://github.com/andriykohut/outages/blob/main/core/src/main/kotlin/party/orlyk/outages/core/source/dtek/DtekFileParser.kt).
 - A page that passes replaces the region's file in one step. After an error, or if nothing has changed, the old file stays, with the old time in `readAt`, so a reader can see how old it is.
 - DTEK's sites sometimes answer with the page of their bot check (Imperva). The log then says `refused by the bot check`, and the next read usually works. `DisconSchedule.fact assignment not found` points to a page that has really changed.
+- During emergency shutdowns DTEK can take the schedule off the page and leave only a banner about them. The file then has the banner and `null` for the schedule.
 - It serves only these files and `/healthz`. `/healthz` says that the process runs, not that the files are fresh.
 
 Each region has a list of ways to load its page, which are tried in order:

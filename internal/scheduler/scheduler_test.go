@@ -405,6 +405,7 @@ func TestScheduler_ChecksBetweenPages(t *testing.T) {
 		check     func(n int) (bool, error)
 		pageFails func(n int) bool
 		fallback  bool
+		emergency bool
 		want      []string
 	}{
 		{
@@ -450,6 +451,12 @@ func TestScheduler_ChecksBetweenPages(t *testing.T) {
 			fallback:  true,
 			want:      []string{"page 10:00", "page 10:05", "page 10:10", "page 10:15", "page 10:20", "page 10:25", "page 10:30"},
 		},
+		{
+			name:      "page without a schedule",
+			check:     unchanged,
+			emergency: true,
+			want:      []string{"page 10:00", "page 10:05", "page 10:10", "page 10:15", "page 10:20", "page 10:25", "page 10:30"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -486,6 +493,9 @@ func TestScheduler_ChecksBetweenPages(t *testing.T) {
 					got = append(got, "page "+now.In(kyiv).Format("15:04"))
 					if tc.pageFails != nil && tc.pageFails(pages) {
 						return "", errors.New("offline")
+					}
+					if tc.emergency {
+						return `<div class="m-attention__text">Введені екстрені відключення.</div>`, nil
 					}
 					lastUpdate = now.In(kyiv).Format("02.01.2006 15:04")
 					return validHTMLFor(now), nil

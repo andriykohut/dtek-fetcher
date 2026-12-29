@@ -166,6 +166,29 @@ func TestParsePage_KeepsEveryBanner(t *testing.T) {
 	}
 }
 
+// emergencyBanner is the pop-up of dtek-krem.com.ua on 2026-12-29, when the page had no schedule.
+const emergencyBanner = `<div class="modal__container m-attention__container"><div class="m-attention__body"><div class="m-attention__text">` +
+	`<p>За наказом НЕК Укренерго введені<strong> екстрені відключення</strong> <strong>електроенергії</strong>.<br>` +
+	`Графіки відключень при цьому не діють.  Будь ласка, розумно споживайте електроенергію, щоб допомогти стабілізувати енергосистему.&nbsp;</p>` +
+	"\n<p>&nbsp;</p></div></div></div>"
+
+func TestParsePage_EmergencyPageHasNoSchedule(t *testing.T) {
+	res, err := ParsePage("<html><body>"+emergencyBanner+"</body></html>", validReadAt)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := `{"readAt":"2026-12-26T07:20:03Z","fact":null,"attention":{"text":"` +
+		`За наказом НЕК Укренерго введені екстрені відключення електроенергії.\n` +
+		`Графіки відключень при цьому не діють.  Будь ласка, розумно споживайте електроенергію, щоб допомогти стабілізувати енергосистему.` +
+		"\u00a0\\n\\n\u00a0" + `"}}`
+	if string(res.JSON) != want {
+		t.Fatalf("got:  %s\nwant: %s", res.JSON, want)
+	}
+	if res.FactUpdate != "" || res.DayCount != 0 {
+		t.Fatalf("unexpected FactUpdate %q and DayCount %d", res.FactUpdate, res.DayCount)
+	}
+}
+
 func TestParsePage_BracesInsideStringsInFact(t *testing.T) {
 	// Extra string field containing braces and escaped quotes must not break brace counting.
 	fact := fmt.Sprintf(`{"note":"a } { \" } string","update":"26.12.2026 07:38","today":%s,"data":[]}`, todayKey)
@@ -235,6 +258,16 @@ func TestParsePage_RejectsInvalidPages(t *testing.T) {
 		{
 			name:   "check page stub without DisconSchedule.fact",
 			html:   `<html><head><meta name="robots" content="noindex,nofollow"><script src="/_Incapsula_Resource"></script></head><body></body></html>`,
+			readAt: validReadAt,
+		},
+		{
+			name:   "no schedule and a banner about something else",
+			html:   `<html><body><div class="m-attention__text">Ми проводимо технічні роботи.</div></body></html>`,
+			readAt: validReadAt,
+		},
+		{
+			name:   "emergency banner on a page whose script has changed",
+			html:   `<html><body>` + emergencyBanner + `<script>DisconSchedule.facts = {};</script></body></html>`,
 			readAt: validReadAt,
 		},
 		{

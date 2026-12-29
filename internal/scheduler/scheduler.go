@@ -37,7 +37,7 @@ type sessionManager interface {
 type pageRead struct {
 	at         time.Time
 	factUpdate string
-	checker    updateChecker // nil if the strategy that loaded the page has no check
+	checker    updateChecker // nil if the strategy that loaded the page has no check, or the page no schedule
 	confirmed  string        // the content that RegionConfig.Confirm has read too
 }
 
@@ -355,7 +355,10 @@ func (s *Scheduler) runRegion(ctx context.Context, region RegionConfig, last pag
 			"days", res.DayCount,
 			"bytes", len(res.JSON),
 		)
-		checker, _ := fetcher.(updateChecker)
+		var checker updateChecker
+		if res.FactUpdate != "" {
+			checker, _ = fetcher.(updateChecker)
+		}
 		return pageRead{at: startedAt, factUpdate: res.FactUpdate, checker: checker, confirmed: res.Content}, nil
 	}
 

@@ -15,7 +15,9 @@ import (
 
 const (
 	maxOutputBytes = 1 << 20
-	factMarker     = "DisconSchedule.fact"
+	scheduleMarker = "DisconSchedule"
+	factMarker     = scheduleMarker + ".fact"
+	emergencyWord  = "екстрен"
 	attentionClass = "m-attention__text"
 	updateLayout   = "02.01.2006 15:04"
 
@@ -63,7 +65,7 @@ var ErrBotCheck = errors.New("refused by the bot check")
 type Result struct {
 	JSON             []byte
 	AttentionMissing bool
-	FactUpdate       string
+	FactUpdate       string // empty if the page has no schedule
 	DayCount         int
 	// Content is what the page says, without the time of the reading, to compare two readings of the page.
 	// It is empty for the pages of DTEK, which are not compared.
@@ -82,28 +84,32 @@ type outputAttention struct {
 
 // ParsePage extracts DisconSchedule.fact and .m-attention__text from raw HTML,
 // validates all rules enforced by outages-server's DtekFileParser/DtekSource,
-// and returns the encoded JSON file bytes.
+// and returns the encoded JSON file bytes. A page without any schedule whose banner
+// tells of emergency shutdowns gives a file with a null fact.
 func ParsePage(htmlDoc string, readAt time.Time) (Result, error) {
 	if strings.TrimSpace(htmlDoc) == "" {
 		return Result{}, errors.New("empty page")
 	}
 
-	rawFact, err := extractFactObject(htmlDoc)
-	if err != nil {
-		if IsBotCheck(htmlDoc) {
-			return Result{}, ErrBotCheck
-		}
-		return Result{}, err
-	}
-
-	factUpdate, dayCount, err := validateFact(rawFact, readAt)
-	if err != nil {
-		return Result{}, err
+	rawFact, factErr := extractFactObject(htmlDoc)
+	if factErr != nil && IsBotCheck(htmlDoc) {
+		return Result{}, ErrBotCheck
 	}
 
 	attentionText, attentionMissing, err := extractAttention(htmlDoc)
 	if err != nil {
 		return Result{}, err
+	}
+
+	var factUpdate string
+	var dayCount int
+	if factErr == nil {
+		factUpdate, dayCount, err = validateFact(rawFact, readAt)
+		if err != nil {
+			return Result{}, err
+		}
+	} else if !isEmergencyPage(htmlDoc, attentionText) {
+		return Result{}, factErr
 	}
 
 	doc := outputDocument{
@@ -134,6 +140,13 @@ func ParsePage(htmlDoc string, readAt time.Time) (Result, error) {
 // IsBotCheck reports whether page is one of Imperva's bot check: the script that tests a browser, or a refusal.
 func IsBotCheck(page string) bool {
 	return len(page) <= maxBotCheckBytes && strings.Contains(page, botCheckMarker)
+}
+
+// isEmergencyPage reports whether htmlDoc is the page that DTEK shows in place of the schedule during emergency shutdowns.
+// A page that mentions the schedule object in a form not known here is a changed one, whatever its banner says.
+func isEmergencyPage(htmlDoc string, attentionText *string) bool {
+	return attentionText != nil && !strings.Contains(htmlDoc, scheduleMarker) &&
+		strings.Contains(strings.ToLower(*attentionText), emergencyWord)
 }
 
 // HasFactObject reports whether htmlDoc contains a complete DisconSchedule.fact = {...} object literal.
