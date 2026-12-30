@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -66,18 +67,21 @@ type Options struct {
 	PollInterval time.Duration
 	Backoff      []time.Duration
 	FetchTimeout time.Duration
-	Now          func() time.Time
-	Sleep        func(ctx context.Context, d time.Duration) error
-	Logger       *slog.Logger
+	// Jitter changes the wait after each read. Nil makes it up to a fifth shorter or longer, at random.
+	Jitter func(time.Duration) time.Duration
+	Now    func() time.Time
+	Sleep  func(ctx context.Context, d time.Duration) error
+	Logger *slog.Logger
 }
 
-// DefaultBackoff returns the per-region failure backoff sequence: 5m, 5m, 10m, 15m...
+// DefaultBackoff returns the per-region failure backoff sequence: 5m, 5m, 10m, 15m, 30m...
 func DefaultBackoff() []time.Duration {
 	return []time.Duration{
 		5 * time.Minute,
 		5 * time.Minute,
 		10 * time.Minute,
 		15 * time.Minute,
+		30 * time.Minute,
 	}
 }
 
@@ -88,6 +92,7 @@ type Scheduler struct {
 	pollInterval time.Duration
 	backoff      []time.Duration
 	fetchTimeout time.Duration
+	jitter       func(time.Duration) time.Duration
 	now          func() time.Time
 	sleep        func(ctx context.Context, d time.Duration) error
 	logger       *slog.Logger
@@ -107,6 +112,10 @@ func New(opts Options) *Scheduler {
 	if timeout <= 0 {
 		timeout = defaultFetchTimeout
 	}
+	jitter := opts.Jitter
+	if jitter == nil {
+		jitter = varyByAFifth
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -125,6 +134,7 @@ func New(opts Options) *Scheduler {
 		pollInterval: poll,
 		backoff:      backoff,
 		fetchTimeout: timeout,
+		jitter:       jitter,
 		now:          nowFn,
 		sleep:        sleepFn,
 		logger:       logger,
@@ -173,7 +183,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 			ranAny = true
 			if s.unchanged(ctx, region, pages[i]) {
-				nextRun[i] = s.now().Add(s.pollInterval)
+				nextRun[i] = s.now().Add(s.jitter(s.pollInterval))
 				if due := s.pageDue(pages[i]); due.Before(nextRun[i]) {
 					nextRun[i] = due
 				}
@@ -183,17 +193,17 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			pages[i] = page
 			if err != nil {
 				failures[i]++
-				delay := s.backoffDelay(failures[i])
+				delay := s.jitter(s.backoffDelay(failures[i]))
 				nextRun[i] = s.now().Add(delay)
 				s.logger.Error("region fetch failed",
 					"region", region.Name,
 					"consecutiveFailures", failures[i],
-					"nextRetryIn", delay.String(),
+					"nextRetryIn", delay.Round(time.Second).String(),
 					"err", err,
 				)
 			} else {
 				failures[i] = 0
-				nextRun[i] = s.now().Add(s.pollInterval)
+				nextRun[i] = s.now().Add(s.jitter(s.pollInterval))
 			}
 		}
 
@@ -386,6 +396,10 @@ func confirm(
 		return fmt.Errorf("%s and %s read different schedules: %s and %s", first, second, content, res.Content)
 	}
 	return nil
+}
+
+func varyByAFifth(d time.Duration) time.Duration {
+	return d - d/5 + rand.N(2*d/5+1)
 }
 
 func defaultSleep(ctx context.Context, d time.Duration) error {

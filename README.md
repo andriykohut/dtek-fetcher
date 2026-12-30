@@ -12,7 +12,7 @@ This is an independent project. It is not affiliated with or endorsed by DTEK or
 
 ## How it works
 
-- Every five minutes it reads the regions, one after the other. After a failure it waits 5, 5, 10 and then 15 minutes, for each region on its own.
+- About every five minutes it reads the regions, one after the other. After a failure it waits about 5, 5, 10, 15 and then 30 minutes, for each region on its own. Every wait is up to a fifth shorter or longer, at random.
 - To go easy on DTEK's servers, `http` loads the whole page only about every 13 minutes, and at the start of a day. In between it sends the small request with which the page itself looks for a new schedule, and loads the page unless the answer is "no change". That answer leaves out the banner, so a new banner can be noticed up to 15 minutes late.
 - `lightpanda` loads the whole page every time, but not its scripts.
 - From DTEK's pages it takes the schedule (`DisconSchedule.fact`) and the text of the banner and checks them strictly. The format is described in [`DtekFileParser`](https://github.com/andriykohut/outages/blob/main/core/src/main/kotlin/party/orlyk/outages/core/source/dtek/DtekFileParser.kt).
@@ -34,7 +34,7 @@ Each region has a list of ways to load its page, which are tried in order:
 
 The site of Zhytomyroblenergo gives some programs a table with other hours, which has the right day and form. So one reading does not show whether its hours are right:
 
-- A browser (`lightpanda` or `chrome`) reads the page every five minutes.
+- A browser (`lightpanda` or `chrome`) reads the page about every five minutes.
 - When it says something new, a plain request with its own fixed User-Agent reads it too. The file is written only if both say the same. Otherwise the old file stays, as after any error, and the log has both tables.
 - This does not help if both get the same wrong table. Compare the file with the page in your own browser now and then.
 
@@ -75,7 +75,7 @@ Copy `.env.example` to `.env` to change them.
 | `KYIV_REGION_STRATEGIES` | `lightpanda` | How to load the page of Kyiv oblast |
 | `ZHYTOMYR_STRATEGIES` | `off` | How to load the page of Zhytomyr oblast: `lightpanda`, `chrome` or both |
 | `ZHYTOMYR_URL` | the page above | Address of the page of Zhytomyr oblast |
-| `POLL_INTERVAL` | `5m` | Time between two reads |
+| `POLL_INTERVAL` | `5m` | Time between two reads, give or take a fifth |
 | `FETCH_TIMEOUT` | `60s` | Limit for one region, over all its strategies |
 | `CDP_SETTLE_TIMEOUT` | `5s` | How long a browser waits for the schedule after the page has loaded |
 | `LIGHTPANDA_CDP_URL` | `ws://lightpanda:9222` | Address of Lightpanda |
