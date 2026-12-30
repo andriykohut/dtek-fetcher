@@ -111,6 +111,9 @@ func TestScheduler_FallbackStrategyOnCheckPageAndPreservesOldFileOnError(t *test
 	}
 }
 
+// exactly is a jitter that leaves each wait as it is.
+func exactly(d time.Duration) time.Duration { return d }
+
 func TestScheduler_BackoffProgressionAndRecovery(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.New(dir, []string{"odesa.json", "kyiv-region.json"})
@@ -149,11 +152,11 @@ func TestScheduler_BackoffProgressionAndRecovery(t *testing.T) {
 				mu.Unlock()
 			}()
 
-			// Fail 5 times (delays: 5m, 5m, 10m, 15m, 15m), then succeed on 6th, then succeed on 7th (5m later) and cancel.
-			if attempt <= 5 {
+			// Fail 6 times (delays: 5m, 5m, 10m, 15m, 30m, 30m), then succeed on 7th, then succeed on 8th (5m later) and cancel.
+			if attempt <= 6 {
 				return "", errors.New("offline")
 			}
-			if attempt >= 7 {
+			if attempt >= 8 {
 				cancel()
 			}
 			return validHTMLFor(currentTime), nil
@@ -183,6 +186,7 @@ func TestScheduler_BackoffProgressionAndRecovery(t *testing.T) {
 		Store:        st,
 		PollInterval: 5 * time.Minute,
 		Backoff:      DefaultBackoff(),
+		Jitter:       exactly,
 		FetchTimeout: 5 * time.Second,
 		Now:          func() time.Time { return currentTime },
 		Sleep: func(ctx context.Context, d time.Duration) error {
@@ -209,13 +213,14 @@ func TestScheduler_BackoffProgressionAndRecovery(t *testing.T) {
 		t.Fatalf("expected strictly sequential execution (maxConcurrency=1), got %d", maxConcurrency)
 	}
 
-	// Verify Odesa failure backoff intervals: 5m, 5m, 10m, 15m, 15m, then reset to 5m after recovery!
+	// Verify Odesa failure backoff intervals: 5m, 5m, 10m, 15m, 30m, 30m, then reset to 5m after recovery!
 	wantDeltas := []time.Duration{
 		5 * time.Minute,
 		5 * time.Minute,
 		10 * time.Minute,
 		15 * time.Minute,
-		15 * time.Minute,
+		30 * time.Minute,
+		30 * time.Minute,
 		5 * time.Minute,
 	}
 	if len(odesaTimes) != len(wantDeltas)+1 {
@@ -233,6 +238,70 @@ func TestScheduler_BackoffProgressionAndRecovery(t *testing.T) {
 		if got := kyivTimes[i].Sub(kyivTimes[i-1]); got != 5*time.Minute {
 			t.Fatalf("kyiv interval %d: got %v, want 5m", i, got)
 		}
+	}
+}
+
+func TestScheduler_WaitsVaryByAFifth(t *testing.T) {
+	for _, after := range []string{"page", "check", "failure"} {
+		t.Run(after, func(t *testing.T) {
+			st, err := store.New(t.TempDir(), []string{"odesa.json"})
+			if err != nil {
+				t.Fatalf("store.New: %v", err)
+			}
+			now := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var (
+				last   string
+				checks int
+				waits  []time.Duration
+			)
+			fetcher := &checkingFetcher{
+				stubFetcher: stubFetcher{name: "http", fn: func(context.Context, string) (string, error) {
+					if after == "failure" {
+						last = "failure"
+						return "", errors.New("offline")
+					}
+					last = "page"
+					return validHTMLFor(now), nil
+				}},
+				// Every second check finds a change, so that no wait is cut short because the page is due.
+				unchanged: func(string) (bool, error) {
+					last = "check"
+					checks++
+					return checks%2 == 1, nil
+				},
+			}
+			sched := New(Options{
+				Store:   st,
+				Backoff: []time.Duration{5 * time.Minute},
+				Now:     func() time.Time { return now },
+				Sleep: func(ctx context.Context, d time.Duration) error {
+					if last == after {
+						waits = append(waits, d)
+					}
+					if len(waits) == 100 {
+						cancel()
+					}
+					now = now.Add(d)
+					return ctx.Err()
+				},
+				Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Regions: []RegionConfig{{Name: "odesa", File: "odesa.json", URL: "https://example.test/odesa", Fetchers: []fetch.Fetcher{fetcher}}},
+			})
+			if err := sched.Run(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+
+			shortest, longest := slices.Min(waits), slices.Max(waits)
+			if shortest < 4*time.Minute || longest > 6*time.Minute {
+				t.Errorf("waits from %v to %v, want them within 4m to 6m", shortest, longest)
+			}
+			if longest-shortest < time.Minute {
+				t.Errorf("waits from %v to %v, want them to differ by more than a minute", shortest, longest)
+			}
+		})
 	}
 }
 
@@ -520,6 +589,7 @@ func TestScheduler_ChecksBetweenPages(t *testing.T) {
 			sched := New(Options{
 				Store:        st,
 				PollInterval: tc.poll,
+				Jitter:       exactly,
 				Now:          func() time.Time { return now },
 				Sleep: func(ctx context.Context, d time.Duration) error {
 					if strings.HasPrefix(got[len(got)-1], "check") && string(readFile()) != string(lastFile) {
